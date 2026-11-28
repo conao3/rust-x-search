@@ -1,4 +1,12 @@
-# x-search
+<p align="center"><img src="docs/assets/banner.png" alt="x-search: Search X posts from the command line with the xAI x_search tool" width="880"></p>
+
+<p align="center"><strong>Search X posts from the command line with the xAI x_search tool</strong></p>
+
+<p align="center"><a href="LICENSE"><img src="https://img.shields.io/github/license/conao3/rust-x-search" alt="License"></a> <a href="https://github.com/conao3/rust-x-search/stargazers"><img src="https://img.shields.io/github/stars/conao3/rust-x-search?style=flat" alt="GitHub stars"></a></p>
+
+<p align="center"><a href="#installation">Installation</a> | <a href="#command-line">Command line</a> | <a href="#usage">Usage</a> | <a href="#development">Development</a> | <a href="#license">License</a></p>
+
+<h1>x-search</h1>
 
 `x-search` is a small CLI wrapper around the xAI Responses API `x_search` tool. It runs the xAI OAuth loopback login itself and stores its own credentials, so it does not depend on any other tool.
 
