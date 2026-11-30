@@ -7,18 +7,18 @@ description = "A small xAI X Search command-line client"
 readme = "README.md"
 
 [dependencies]
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 base64 = "0.23.1"
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
-clap = { version = "4.6.9", features = ["derive", "env", "wrap_help"] }
+clap = { version = "4.6.10", features = ["derive", "env", "wrap_help"] }
 fs2 = "0.4.3"
 rand = "0.10.4"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
 serde_urlencoded = "0.7.1"
-sha2 = "0.11.1"
+sha2 = "0.11.2"
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread"] }
 url = "2.5.9"
 unicode-width = "0.2.3"
-webbrowser = "1.2.7"
+webbrowser = "1.2.8"
