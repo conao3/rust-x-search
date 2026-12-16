@@ -47,7 +47,7 @@ Commands follow the AWS CLI grammar: `x-search [global options] <command> <subco
 - Global options: `--output json|text|table` (default `json`), `--debug`, `--version`.
 - `help` works at every level: `x-search help`, `x-search post help`, `x-search post search-posts help`.
 - Output keys are PascalCase.
-- Exit codes: 0 success, 252 invalid command or parameter, 254 xAI returned an error or could not be reached (search, OAuth discovery, token exchange or refresh, authorization callback), 255 other failures such as missing credentials.
+- Exit codes: 0 success, 252 invalid command or parameter, 254 xAI returned an error or could not be reached (including search timeouts), 255 other failures such as missing credentials.
 
 ## OAuth login
 
@@ -105,15 +105,30 @@ x-search post search-posts --auth api-key --query "Hermes Agent"
 Useful filters:
 
 ```sh
-x-search post search-posts --allowed-handles xai --from-date 2026-05-01 --query "Hermes Agent"
-x-search post search-posts --excluded-handles elonmusk --query "xAI news"
+x-search post search-posts --allowed-handles sample_news --from-date 2026-05-01 --query "Release notes"
+x-search post search-posts --excluded-handles sample_feed --query "Release notes"
 x-search post search-posts --image-understanding --query "AI posts with screenshots"
 x-search post search-posts --include-response --query "What are people saying about xAI?"
 ```
 
-The output is `{"Text": "...", "Citations": ["https://x.com/..."]}`; `--include-response` adds the full API response (keys converted to PascalCase) as `Response`. `--output text` prints the answer followed by a `Citations:` list; pipe the JSON into `jq -r .Text` to print only the answer.
+Dates must use `YYYY-MM-DD`. The start date is inclusive and the end date is exclusive (midnight UTC); to search a single day, set the end date to the following day. Use at most 20 distinct handles in either the allowed or excluded list, not both. Handles may contain ASCII letters, digits, or underscores. A leading `@` is optional, and duplicate handles are collapsed case-insensitively. Use `--query=VALUE` or `--system-prompt=VALUE` if the value begins with a hyphen.
 
-The CLI sends a single Responses API request with:
+Preview the exact JSON body without reading credentials, opening a browser, or making any network request:
+
+```sh
+x-search post search-posts --dry-run --allowed-handles @sample_news \
+  --from-date 2026-05-01 --to-date 2026-05-02 --query "Release notes"
+```
+
+The preview always prints the body as JSON in the API's field names, regardless of `--output`. It contains the query and system prompt, but no URL, request headers, or credentials.
+
+The output is `{"Text": "...", "Citations": ["https://x.com/..."]}`; `--include-response` adds the full API response (credential echoes redacted and keys converted to PascalCase) as `Response`. `--output text` prints the answer followed by a `Citations:` list; pipe the JSON into `jq -r .Text` to print only the answer.
+
+Citations combine top-level URLs and structured response annotations, without duplicates. Table output displays the answer and citations in separate rows; JSON is best for inspecting the full response.
+
+The CLI sends a single Responses API request and does not automatically retry or follow redirects. Set `--timeout-seconds` to change the 120-second HTTP timeout. Errors report the HTTP status without printing the server's error body. `--debug` logs request progress without printing request content.
+
+The request contains:
 
 - model: `grok-4.3` by default (`--model`)
 - system prompt: `--system-prompt`
@@ -145,9 +160,11 @@ The CLI does not print access tokens or refresh tokens.
 ```sh
 nix develop -c cargo fmt --check
 nix develop -c cargo check
-nix develop -c cargo clippy -- -D warnings
+nix develop -c cargo clippy --all-targets -- -D warnings
 nix develop -c cargo test
 ```
+
+The CLI integration tests use a loopback HTTP fixture and synthetic credentials. They do not require access to xAI.
 
 ## License
 

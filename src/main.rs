@@ -1,6 +1,7 @@
 mod error;
 mod grammar;
 mod output;
+mod search;
 
 use anyhow::{anyhow, bail, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
@@ -88,7 +89,7 @@ struct ConfigArgs {
 #[derive(Args)]
 struct SearchPostsArgs {
     /// Query or question to answer using X Search
-    #[arg(long, allow_hyphen_values = true)]
+    #[arg(long)]
     query: String,
     /// xAI model to call
     #[arg(long, default_value = DEFAULT_MODEL)]
@@ -129,11 +130,14 @@ struct SearchPostsArgs {
     #[arg(long, overrides_with = "video_understanding")]
     no_video_understanding: bool,
     /// System prompt sent before the user query
-    #[arg(long, allow_hyphen_values = true, default_value = DEFAULT_SYSTEM_PROMPT)]
+    #[arg(long, default_value = DEFAULT_SYSTEM_PROMPT)]
     system_prompt: String,
-    /// HTTP timeout in seconds
-    #[arg(long, default_value_t = 120)]
+    /// HTTP timeout in seconds (must be positive)
+    #[arg(long, default_value_t = 120, value_parser = clap::value_parser!(u64).range(1..))]
     timeout_seconds: u64,
+    /// Print the JSON request body without reading credentials or contacting xAI
+    #[arg(long)]
+    dry_run: bool,
     /// Add the full API response (keys converted to PascalCase) as Response
     #[arg(long, overrides_with = "no_include_response")]
     include_response: bool,
@@ -174,12 +178,6 @@ enum AuthMode {
     Auto,
     ApiKey,
     Oauth,
-}
-
-#[derive(Debug)]
-struct RuntimeCredentials {
-    bearer_token: String,
-    base_url: String,
 }
 
 #[derive(Debug)]
@@ -262,11 +260,6 @@ async fn run() -> error::Result<()> {
     let mut root = Cli::command();
     root.build();
     let argv = grammar::prepare(&root, std::env::args_os().collect())?;
-    let debug = argv.iter().any(|token| token == "--debug");
-    if debug {
-        eprintln!("debug: argv {:?}", &argv[1..]);
-    }
-
     let cli = match Cli::try_parse_from(&argv) {
         Ok(cli) => cli,
         Err(error) => {
@@ -278,10 +271,21 @@ async fn run() -> error::Result<()> {
 
     let (name, response) = match cli.command {
         Command::Post(PostCommand::SearchPosts(args)) => {
-            if args.query.trim().is_empty() {
-                return Err(error::parameter("--query must not be empty"));
+            let body = search::request_body(&args)?;
+            if args.dry_run {
+                return write_output(&output::render(
+                    "SearchPostsRequest",
+                    Response {
+                        value: body,
+                        text: None,
+                    },
+                    OutputFormat::Json,
+                )?);
             }
-            let output = search_posts(&args, debug).await.map_err(classify)?;
+            let url = search::responses_url(&selected_base_url(&args))?;
+            let output = search_posts(&args, url, body, cli.debug)
+                .await
+                .map_err(classify)?;
             let text = text_response(&output);
             (
                 "search-posts",
@@ -312,45 +316,75 @@ async fn run() -> error::Result<()> {
             )
         }
     };
-    print!(
-        "{}",
-        output::render(&grammar::pascal_case(name), response, cli.output)?
-    );
-    Ok(())
+    write_output(&output::render(
+        &grammar::pascal_case(name),
+        response,
+        cli.output,
+    )?)
 }
 
-async fn search_posts(args: &SearchPostsArgs, debug: bool) -> Result<SearchPostsOutput> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(args.timeout_seconds))
-        .build()?;
-    let credentials = resolve_runtime_credentials(args, &client).await?;
+fn write_output(value: &str) -> error::Result<()> {
+    match std::io::stdout().lock().write_all(value.as_bytes()) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        Err(error) => Err(error::other(format!("failed to write output: {error}"))),
+    }
+}
 
-    let body = request_body(args)?;
-    let url = format!("{}/responses", credentials.base_url.trim_end_matches('/'));
+async fn search_posts(
+    args: &SearchPostsArgs,
+    url: Url,
+    body: Value,
+    debug: bool,
+) -> Result<SearchPostsOutput> {
+    let timeout = Duration::from_secs(args.timeout_seconds);
+    let bearer_token = resolve_runtime_credentials(args, timeout).await?;
+    let client = reqwest::Client::builder()
+        .timeout(timeout)
+        // A POST that reached the service might already have incurred charges.
+        .retry(reqwest::retry::never())
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+
     if debug {
-        eprintln!("debug: POST {url}");
-        eprintln!("debug: request body {body}");
+        eprintln!("debug: sending Responses API request");
     }
 
     let response = client
         .post(url)
-        .bearer_auth(credentials.bearer_token)
+        .bearer_auth(&bearer_token)
         .json(&body)
         .send()
         .await
-        .map_err(|e| service(format!("failed to send request to xAI: {e}")))?;
+        .map_err(|error| search_request_error("send request", error))?;
 
     let status = response.status();
+    if debug {
+        eprintln!("debug: Responses API returned {status}");
+    }
+    if !status.is_success() {
+        // Do not print server-supplied error bodies or headers; they can echo credentials.
+        service_bail!("xAI API returned {status}");
+    }
+
     let value: Value = response
         .json()
         .await
-        .map_err(|e| service(format!("failed to parse xAI response as JSON: {e}")))?;
-
-    if !status.is_success() {
-        service_bail!("xAI API returned {status}: {}", pretty_json(&value));
+        .map_err(|error| search_request_error("decode response as JSON", error))?;
+    if !value.is_object() {
+        service_bail!("xAI API returned a JSON response that was not an object");
+    }
+    if value.get("error").is_some_and(|error| !error.is_null())
+        || matches!(
+            value.get("status").and_then(Value::as_str),
+            Some("failed" | "cancelled")
+        )
+    {
+        service_bail!("xAI API reported a failed response");
     }
 
-    let (text, citations) = extract_response(&value);
+    let value = search::redact_credentials(value, &bearer_token);
+    let (text, citations) = search::extract_response(&value);
     if text.trim().is_empty() && !args.include_response {
         service_bail!(
             "response did not contain output text; rerun with --include-response to inspect the raw response"
@@ -361,6 +395,17 @@ async fn search_posts(args: &SearchPostsArgs, debug: bool) -> Result<SearchPosts
         citations,
         response: args.include_response.then(|| pascal_case_keys(value)),
     })
+}
+
+fn search_request_error(action: &str, error: reqwest::Error) -> anyhow::Error {
+    if error.is_timeout() {
+        service("xAI request timed out; adjust --timeout-seconds if needed".to_string())
+    } else {
+        service(format!(
+            "failed to {action} for xAI: {}",
+            error.without_url()
+        ))
+    }
 }
 
 fn get_oauth_status(config: &ConfigArgs) -> Result<GetOauthStatusOutput> {
@@ -734,49 +779,42 @@ fn random_hex(byte_len: usize) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-async fn resolve_runtime_credentials(
-    args: &SearchPostsArgs,
-    client: &reqwest::Client,
-) -> Result<RuntimeCredentials> {
+async fn resolve_runtime_credentials(args: &SearchPostsArgs, timeout: Duration) -> Result<String> {
     match args.auth {
         AuthMode::ApiKey => resolve_api_key_credentials(args),
-        AuthMode::Oauth => resolve_oauth_credentials(args, client).await,
+        AuthMode::Oauth => resolve_oauth_credentials(args, timeout).await,
         AuthMode::Auto => {
             if std::env::var_os(&args.api_key_env).is_some() {
                 resolve_api_key_credentials(args)
             } else {
-                resolve_oauth_credentials(args, client).await
+                resolve_oauth_credentials(args, timeout).await
             }
         }
     }
 }
 
-fn resolve_api_key_credentials(args: &SearchPostsArgs) -> Result<RuntimeCredentials> {
+fn resolve_api_key_credentials(args: &SearchPostsArgs) -> Result<String> {
     let bearer_token = std::env::var(&args.api_key_env)
-        .with_context(|| format!("{} is not set", args.api_key_env))?;
-    Ok(RuntimeCredentials {
-        bearer_token,
-        base_url: selected_base_url(args),
-    })
+        .with_context(|| format!("{} is not set or is not valid UTF-8", args.api_key_env))?;
+    if bearer_token.trim().is_empty() {
+        bail!("{} is empty", args.api_key_env);
+    }
+    Ok(bearer_token)
 }
 
-async fn resolve_oauth_credentials(
-    args: &SearchPostsArgs,
-    client: &reqwest::Client,
-) -> Result<RuntimeCredentials> {
+async fn resolve_oauth_credentials(args: &SearchPostsArgs, timeout: Duration) -> Result<String> {
     let auth_file = auth_file_path(&args.config)?;
     let auth_store = read_auth_store(&auth_file)?;
     let access_token = xai_access_token(&auth_store)?;
 
     if access_token_is_expiring(&access_token, XAI_REFRESH_SKEW_SECONDS) {
-        refresh_xai_oauth_tokens(&auth_file, client).await?;
+        let client = reqwest::Client::builder().timeout(timeout).build()?;
+        refresh_xai_oauth_tokens(&auth_file, &client).await?;
+        let refreshed_store = read_auth_store(&auth_file)?;
+        xai_access_token(&refreshed_store)
+    } else {
+        Ok(access_token)
     }
-
-    let auth_store = read_auth_store(&auth_file)?;
-    Ok(RuntimeCredentials {
-        bearer_token: xai_access_token(&auth_store)?,
-        base_url: selected_base_url(args),
-    })
 }
 
 async fn refresh_xai_oauth_tokens(auth_file: &Path, client: &reqwest::Client) -> Result<()> {
@@ -1011,7 +1049,7 @@ fn xai_access_token(auth_store: &Value) -> Result<String> {
         .filter(|token| !token.is_empty())
         .map(str::to_string)
         .ok_or_else(|| {
-            anyhow!("xAI OAuth state is missing access_token. Run `x-search auth login` to re-authenticate.")
+            anyhow!("xAI OAuth state is missing access_token. Run `x-search auth start-oauth-login` to re-authenticate.")
         })
 }
 
@@ -1023,7 +1061,7 @@ fn xai_refresh_token(auth_store: &Value) -> Result<String> {
         .filter(|token| !token.is_empty())
         .map(str::to_string)
         .ok_or_else(|| {
-            anyhow!("xAI OAuth state is missing refresh_token. Run `x-search auth login` to re-authenticate.")
+            anyhow!("xAI OAuth state is missing refresh_token. Run `x-search auth start-oauth-login` to re-authenticate.")
         })
 }
 
@@ -1056,108 +1094,6 @@ fn validate_xai_endpoint(endpoint: &str) -> Result<()> {
         bail!("xAI OAuth token endpoint host must be x.ai or a *.x.ai subdomain");
     }
     Ok(())
-}
-
-fn request_body(args: &SearchPostsArgs) -> Result<Value> {
-    let query = args.query.as_str();
-    let mut tool = json!({ "type": "x_search" });
-    let tool_obj = tool
-        .as_object_mut()
-        .ok_or_else(|| anyhow!("internal error: tool is not an object"))?;
-
-    if !args.allowed_handles.is_empty() {
-        tool_obj.insert(
-            "allowed_x_handles".to_string(),
-            json!(normalize_handles(&args.allowed_handles)),
-        );
-    }
-    if !args.excluded_handles.is_empty() {
-        tool_obj.insert(
-            "excluded_x_handles".to_string(),
-            json!(normalize_handles(&args.excluded_handles)),
-        );
-    }
-    if let Some(from_date) = &args.from_date {
-        tool_obj.insert("from_date".to_string(), json!(from_date));
-    }
-    if let Some(to_date) = &args.to_date {
-        tool_obj.insert("to_date".to_string(), json!(to_date));
-    }
-    if args.image_understanding {
-        tool_obj.insert("enable_image_understanding".to_string(), json!(true));
-    }
-    if args.video_understanding {
-        tool_obj.insert("enable_video_understanding".to_string(), json!(true));
-    }
-
-    Ok(json!({
-        "model": args.model,
-        "input": [
-            { "role": "system", "content": args.system_prompt },
-            { "role": "user", "content": query }
-        ],
-        "tools": [tool]
-    }))
-}
-
-fn normalize_handles(handles: &[String]) -> Vec<String> {
-    handles
-        .iter()
-        .map(|handle| handle.trim().trim_start_matches('@').to_string())
-        .filter(|handle| !handle.is_empty())
-        .collect()
-}
-
-fn extract_response(raw: &Value) -> (String, Vec<String>) {
-    let text = raw
-        .get("output_text")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .or_else(|| extract_text_from_output(raw.get("output")))
-        .unwrap_or_default();
-
-    let citations = raw
-        .get("citations")
-        .and_then(Value::as_array)
-        .map(|citations| {
-            citations
-                .iter()
-                .map(|citation| match citation {
-                    Value::String(url) => url.clone(),
-                    other => other
-                        .get("url")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| other.to_string()),
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-
-    (text, citations)
-}
-
-fn extract_text_from_output(output: Option<&Value>) -> Option<String> {
-    let mut parts = Vec::new();
-    let output = output?.as_array()?;
-
-    for item in output {
-        if let Some(content) = item.get("content").and_then(Value::as_array) {
-            for chunk in content {
-                if let Some(text) = chunk.get("text").and_then(Value::as_str) {
-                    parts.push(text.to_string());
-                } else if let Some(text) = chunk.get("output_text").and_then(Value::as_str) {
-                    parts.push(text.to_string());
-                }
-            }
-        }
-    }
-
-    if parts.is_empty() {
-        None
-    } else {
-        Some(parts.join("\n"))
-    }
 }
 
 fn text_response(output: &SearchPostsOutput) -> String {
@@ -1195,38 +1131,9 @@ fn pascal_case_keys(value: Value) -> Value {
     }
 }
 
-fn pretty_json(value: &Value) -> String {
-    serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn normalizes_handles() {
-        let handles = vec!["@xai".to_string(), " elonmusk ".to_string(), "".to_string()];
-        assert_eq!(normalize_handles(&handles), vec!["xai", "elonmusk"]);
-    }
-
-    #[test]
-    fn extracts_output_text() {
-        let value = json!({ "output_text": "hello" });
-        assert_eq!(extract_response(&value).0, "hello");
-    }
-
-    #[test]
-    fn extracts_nested_output_text() {
-        let value = json!({
-            "output": [
-                { "type": "message", "content": [
-                    { "type": "output_text", "text": "hello" },
-                    { "type": "output_text", "text": "world" }
-                ]}
-            ]
-        });
-        assert_eq!(extract_response(&value).0, "hello\nworld");
-    }
 
     #[test]
     fn validates_xai_endpoint_hosts() {
@@ -1259,15 +1166,6 @@ mod tests {
     #[test]
     fn parser_definition_is_consistent() {
         Cli::command().debug_assert();
-    }
-
-    #[test]
-    fn extracts_citation_urls() {
-        let value = json!({ "citations": ["https://x.com/a/status/1", { "url": "https://x.com/b/status/2" }] });
-        assert_eq!(
-            extract_response(&value).1,
-            vec!["https://x.com/a/status/1", "https://x.com/b/status/2"]
-        );
     }
 
     #[test]

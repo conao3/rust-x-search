@@ -1,0 +1,284 @@
+use std::collections::HashSet;
+
+use chrono::NaiveDate;
+use serde_json::{json, Map, Value};
+use url::Url;
+
+use crate::error::{parameter, Result};
+use crate::SearchPostsArgs;
+
+const MAX_HANDLES: usize = 20;
+
+pub fn request_body(args: &SearchPostsArgs) -> Result<Value> {
+    if args.query.trim().is_empty() {
+        return Err(parameter("--query must not be empty"));
+    }
+
+    let from = date("--from-date", args.from_date.as_deref())?;
+    let to = date("--to-date", args.to_date.as_deref())?;
+    if matches!((from, to), (Some(from), Some(to)) if from >= to) {
+        return Err(parameter("--to-date must be later than --from-date"));
+    }
+
+    let mut tool = Map::new();
+    tool.insert("type".to_string(), json!("x_search"));
+    for (flag, key, handles) in [
+        (
+            "--allowed-handles",
+            "allowed_x_handles",
+            &args.allowed_handles,
+        ),
+        (
+            "--excluded-handles",
+            "excluded_x_handles",
+            &args.excluded_handles,
+        ),
+    ] {
+        if !handles.is_empty() {
+            tool.insert(key.to_string(), json!(normalize_handles(flag, handles)?));
+        }
+    }
+    if let Some(from) = &args.from_date {
+        tool.insert("from_date".to_string(), json!(from));
+    }
+    if let Some(to) = &args.to_date {
+        tool.insert("to_date".to_string(), json!(to));
+    }
+    if args.image_understanding {
+        tool.insert("enable_image_understanding".to_string(), json!(true));
+    }
+    if args.video_understanding {
+        tool.insert("enable_video_understanding".to_string(), json!(true));
+    }
+
+    Ok(json!({
+        "model": args.model,
+        "input": [
+            { "role": "system", "content": args.system_prompt },
+            { "role": "user", "content": args.query }
+        ],
+        "tools": [tool]
+    }))
+}
+
+fn date(flag: &str, input: Option<&str>) -> Result<Option<NaiveDate>> {
+    input
+        .map(|value| {
+            NaiveDate::parse_from_str(value, "%Y-%m-%d")
+                .ok()
+                .filter(|date| value.len() == 10 && date.format("%Y-%m-%d").to_string() == value)
+                .ok_or_else(|| {
+                    parameter(format!("{flag} must be a valid date in YYYY-MM-DD format"))
+                })
+        })
+        .transpose()
+}
+
+fn normalize_handles<'a>(flag: &str, handles: &'a [String]) -> Result<Vec<&'a str>> {
+    let mut seen = HashSet::new();
+    let mut normalized = Vec::new();
+    for handle in handles {
+        let handle = handle.trim();
+        let handle = handle.strip_prefix('@').unwrap_or(handle);
+        if handle.is_empty()
+            || !handle
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return Err(parameter(format!(
+                "{flag} requires handles containing only letters, digits or underscores, with an optional leading @"
+            )));
+        }
+        if seen.insert(handle.to_ascii_lowercase()) {
+            normalized.push(handle);
+        }
+    }
+    if normalized.len() > MAX_HANDLES {
+        return Err(parameter(format!(
+            "{flag} accepts up to {MAX_HANDLES} distinct handles"
+        )));
+    }
+    Ok(normalized)
+}
+
+pub fn responses_url(base: &str) -> Result<Url> {
+    let invalid = || {
+        parameter(
+            "the API base URL must be an HTTP(S) URL without credentials, a query or a fragment",
+        )
+    };
+    let mut url = Url::parse(base).map_err(|_| invalid())?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(invalid());
+    }
+    url.path_segments_mut()
+        .map_err(|()| invalid())?
+        .pop_if_empty()
+        .push("responses");
+    Ok(url)
+}
+
+pub fn extract_response(raw: &Value) -> (String, Vec<String>) {
+    let chunks = array(raw.get("output"))
+        .filter(|item| has_optional_type(item, "message"))
+        .flat_map(|item| array(item.get("content")))
+        .filter(|chunk| has_optional_type(chunk, "output_text"));
+
+    let text = nonempty_string(raw.get("output_text"))
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            chunks
+                .clone()
+                .filter_map(|chunk| {
+                    nonempty_string(chunk.get("text"))
+                        .or_else(|| nonempty_string(chunk.get("output_text")))
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        });
+
+    let top_level = array(raw.get("citations")).filter_map(|citation| {
+        citation
+            .as_str()
+            .or_else(|| citation.get("url").and_then(Value::as_str))
+    });
+    let annotations = chunks
+        .flat_map(|chunk| array(chunk.get("annotations")))
+        .filter(|annotation| annotation.get("type").and_then(Value::as_str) == Some("url_citation"))
+        .filter_map(|annotation| annotation.get("url").and_then(Value::as_str));
+
+    let mut seen = HashSet::new();
+    let citations = top_level
+        .chain(annotations)
+        .map(str::trim)
+        .filter(|url| !url.chars().any(|c| c.is_whitespace() || c.is_control()))
+        .filter(|url| {
+            Url::parse(url)
+                .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.host().is_some())
+        })
+        .filter(|&url| seen.insert(url))
+        .map(str::to_owned)
+        .collect();
+
+    (text, citations)
+}
+
+fn nonempty_string(value: Option<&Value>) -> Option<&str> {
+    value
+        .and_then(Value::as_str)
+        .filter(|text| !text.trim().is_empty())
+}
+
+fn array(value: Option<&Value>) -> impl Iterator<Item = &Value> + Clone {
+    value.and_then(Value::as_array).into_iter().flatten()
+}
+
+fn has_optional_type(value: &Value, expected: &str) -> bool {
+    value
+        .get("type")
+        .is_none_or(|kind| kind.as_str() == Some(expected))
+}
+
+pub fn redact_credentials(value: Value, credential: &str) -> Value {
+    if credential.is_empty() {
+        return value;
+    }
+    match value {
+        Value::String(text) => Value::String(text.replace(credential, "[REDACTED]")),
+        Value::Array(items) => Value::Array(
+            items
+                .into_iter()
+                .map(|item| redact_credentials(item, credential))
+                .collect(),
+        ),
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(key, item)| {
+                    (
+                        key.replace(credential, "[REDACTED]"),
+                        redact_credentials(item, credential),
+                    )
+                })
+                .collect(),
+        ),
+        value => value,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefers_nonempty_top_level_text_but_still_collects_annotations() {
+        let value = json!({
+            "output_text": "Top-level answer",
+            "citations": [" https://example.invalid/first ", {"url": "https://example.invalid/second"}, null, "not a URL"],
+            "output": [{"type": "message", "content": [{
+                "type": "output_text",
+                "text": "Nested answer",
+                "annotations": [
+                    {"type": "url_citation", "url": "https://example.invalid/second"},
+                    {"type": "url_citation", "url": "https://example.invalid/third"},
+                    {"type": "file_citation", "url": "https://example.invalid/ignored"},
+                    {"type": "url_citation", "url": "javascript:example"}
+                ]
+            }]}]
+        });
+        assert_eq!(
+            extract_response(&value),
+            (
+                "Top-level answer".to_string(),
+                vec![
+                    "https://example.invalid/first".to_string(),
+                    "https://example.invalid/second".to_string(),
+                    "https://example.invalid/third".to_string(),
+                ]
+            )
+        );
+    }
+
+    #[test]
+    fn uses_nested_text_if_the_top_level_text_is_blank() {
+        let value = json!({
+            "output_text": " \n",
+            "output": [
+                {"type": "tool_call", "content": [{"text": "Not an answer"}]},
+                {"type": "message", "content": [
+                    {"type": "output_text", "text": "First paragraph"},
+                    {"type": "refusal", "text": "Not an output text block"},
+                    {"type": "output_text", "text": "", "output_text": "Second paragraph"}
+                ]}
+            ]
+        });
+        assert_eq!(
+            extract_response(&value).0,
+            "First paragraph\nSecond paragraph"
+        );
+    }
+
+    #[test]
+    fn api_url_retains_encoded_path_segments() {
+        assert_eq!(
+            responses_url("http://127.0.0.1/v%201/").unwrap().as_str(),
+            "http://127.0.0.1/v%201/responses"
+        );
+        assert!(responses_url("http://127.0.0.1/?sensitive=value").is_err());
+        assert!(responses_url("http://example:password@127.0.0.1/").is_err());
+    }
+
+    #[test]
+    fn redacts_credentials_in_response_keys_and_values() {
+        let response = json!({"synthetic-secret": ["Bearer synthetic-secret", 21]});
+        assert_eq!(
+            redact_credentials(response, "synthetic-secret"),
+            json!({"[REDACTED]": ["Bearer [REDACTED]", 21]})
+        );
+    }
+}
