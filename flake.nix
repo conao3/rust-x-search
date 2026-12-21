@@ -1,26 +1,50 @@
 {
   description = "A small xAI X Search command-line client";
 
-  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
+    flake-parts.url = "github:hercules-ci/flake-parts";
+    treefmt-nix.url = "github:numtide/treefmt-nix";
+  };
 
   outputs =
-    { self, nixpkgs }:
-    let
+    inputs@{ flake-parts, ... }:
+    flake-parts.lib.mkFlake { inherit inputs; } {
       systems = [
         "x86_64-linux"
         "aarch64-linux"
         "aarch64-darwin"
       ];
-      forAllSystems = nixpkgs.lib.genAttrs systems;
-    in
-    {
-      devShells = forAllSystems (
-        system:
+
+      imports = [ inputs.treefmt-nix.flakeModule ];
+
+      perSystem =
+        { pkgs, ... }:
         let
-          pkgs = import nixpkgs { inherit system; };
+          cargoToml = pkgs.lib.importTOML ./Cargo.toml;
         in
         {
-          default = pkgs.mkShell {
+          packages.default = pkgs.rustPlatform.buildRustPackage {
+            pname = cargoToml.package.name;
+            version = cargoToml.package.version;
+            src = pkgs.lib.cleanSource ./.;
+            cargoLock.lockFile = ./Cargo.lock;
+            nativeBuildInputs = [ pkgs.pkg-config ];
+            buildInputs = [ pkgs.aws-lc ];
+            nativeCheckInputs = [ pkgs.cacert ];
+            preCheck = ''
+              export SSL_CERT_FILE="${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
+            '';
+            meta = {
+              description = cargoToml.package.description;
+              homepage = "https://github.com/conao3/rust-x-search";
+              license = pkgs.lib.licenses.asl20;
+              mainProgram = cargoToml.package.name;
+              platforms = pkgs.lib.platforms.unix;
+            };
+          };
+
+          devShells.default = pkgs.mkShell {
             packages = with pkgs; [
               cargo
               clippy
@@ -31,15 +55,14 @@
               rustfmt
             ];
           };
-        }
-      );
 
-      formatter = forAllSystems (
-        system:
-        let
-          pkgs = import nixpkgs { inherit system; };
-        in
-        pkgs.nixfmt
-      );
+          treefmt.programs = {
+            nixfmt.enable = true;
+            rustfmt = {
+              enable = true;
+              edition = "2021";
+            };
+          };
+        };
     };
 }

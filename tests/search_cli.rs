@@ -14,6 +14,11 @@ fn cli() -> Command {
         .env_clear()
         .env("XAI_BASE_URL", "http://127.0.0.1:1")
         .args(["post", "search-posts"]);
+    for key in ["SSL_CERT_FILE", "SSL_CERT_DIR"] {
+        if let Ok(value) = std::env::var(key) {
+            command.env(key, value);
+        }
+    }
     command
 }
 
