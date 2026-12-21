@@ -5,6 +5,8 @@ edition = "2021"
 license = "Apache-2.0"
 description = "A small xAI X Search command-line client"
 readme = "README.md"
+repository = "https://github.com/conao3/rust-x-search"
+include = ["/src/**", "/tests/**", "/Cargo.lock", "/README.md", "/LICENSE"]
 
 [dependencies]
 anyhow = "1.0.105"

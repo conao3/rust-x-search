@@ -20,7 +20,7 @@ By default it uses:
 With `cargo`:
 
 ```sh
-cargo install --git https://github.com/conao3/rust-x-search
+cargo install x-search
 ```
 
 With Nix (run the binary directly from the source tree):
@@ -165,6 +165,17 @@ nix develop -c cargo test
 ```
 
 The CLI integration tests use a loopback HTTP fixture and synthetic credentials. They do not require access to xAI.
+
+## Release
+
+After CI passes on `master`, run [release.yml](.github/workflows/release.yml)
+with a `patch`, `minor`, or `major` bump. The workflow verifies the package,
+pushes the version commit and tag together, publishes to crates.io using
+OIDC Trusted Publishing, and creates a GitHub Release with generated notes.
+
+```sh
+gh workflow run release.yml --repo conao3/rust-x-search --ref master -f version_bump=patch
+```
 
 ## License
 
