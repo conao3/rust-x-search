@@ -24,6 +24,7 @@ const XAI_OAUTH_SCOPE: &str = "openid profile email offline_access grok-cli:acce
 const XAI_OAUTH_REDIRECT_HOST: &str = "127.0.0.1";
 const XAI_OAUTH_REDIRECT_PORT: u16 = 56121;
 const XAI_OAUTH_REDIRECT_PATH: &str = "/callback";
+const MAX_CALLBACK_HEADER_BYTES: usize = 16 * 1024;
 const DEFAULT_CONFIG_SUBDIR: &str = "x-search";
 const AUTH_FILE_NAME: &str = "auth.json";
 const AUTH_STORE_VERSION: u64 = 1;
@@ -114,7 +115,11 @@ impl OauthEndpoints {
 }
 
 fn oauth_http_client(timeout: Duration) -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder().timeout(timeout).build()?)
+    Ok(reqwest::Client::builder()
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .build()?)
 }
 
 fn acquire_auth_lock(auth_file: &Path) -> Result<File> {
@@ -168,7 +173,9 @@ pub(crate) async fn start_oauth_login_with(
     if !login_args.force {
         if let Ok(auth_store) = read_auth_store(&auth_file) {
             if let Ok(access_token) = xai_access_token(&auth_store) {
-                if !access_token_is_expiring(&access_token, 60) {
+                if xai_refresh_token(&auth_store).is_ok()
+                    && !access_token_is_expiring(&access_token, XAI_REFRESH_SKEW_SECONDS)
+                {
                     eprintln!(
                         "Existing xAI OAuth credentials are already available. Run with --force to start a new OAuth login."
                     );
@@ -196,8 +203,10 @@ pub(crate) async fn start_oauth_login_with(
         .ok_or_else(|| service("xAI OIDC discovery response was missing token_endpoint"))?
         .trim()
         .to_string();
-    validate_xai_endpoint_with(&authorization_endpoint, endpoints)?;
-    validate_xai_endpoint_with(&token_endpoint, endpoints)?;
+    validate_xai_endpoint_with("authorization endpoint", &authorization_endpoint, endpoints)
+        .map_err(|error| service(error.to_string()))?;
+    validate_xai_endpoint_with("token endpoint", &token_endpoint, endpoints)
+        .map_err(|error| service(error.to_string()))?;
 
     let listener = bind_xai_callback_listener()?;
     let actual_port = listener.local_addr()?.port();
@@ -231,21 +240,10 @@ pub(crate) async fn start_oauth_login_with(
         }
     }
 
-    let callback = wait_for_oauth_callback(
-        listener,
-        XAI_OAUTH_REDIRECT_PATH,
-        Duration::from_secs(login_args.timeout_seconds.max(20) * 9),
-    )?;
+    let callback_wait = Duration::from_secs(login_args.timeout_seconds.saturating_mul(9).max(180));
+    let callback =
+        wait_for_oauth_callback(listener, XAI_OAUTH_REDIRECT_PATH, &state, callback_wait)?;
 
-    if let Some(error) = callback.error {
-        service_bail!(
-            "xAI authorization failed: {}",
-            callback.error_description.unwrap_or(error)
-        );
-    }
-    if callback.state.as_deref() != Some(state.as_str()) {
-        service_bail!("xAI authorization failed: state mismatch");
-    }
     let code = callback
         .code
         .filter(|code| !code.trim().is_empty())
@@ -286,15 +284,24 @@ async fn xai_oauth_discovery(
         .header(reqwest::header::ACCEPT, "application/json")
         .send()
         .await
-        .map_err(|e| service(format!("xAI OIDC discovery failed: {e}")))?;
+        .map_err(|error| {
+            service(format!(
+                "xAI OIDC discovery failed: {}",
+                error.without_url()
+            ))
+        })?;
     let status = response.status();
-    let value: Value = response.json().await.map_err(|e| {
-        service(format!(
-            "failed to parse xAI OIDC discovery response as JSON: {e}"
-        ))
-    })?;
     if !status.is_success() {
         service_bail!("xAI OIDC discovery returned {status}");
+    }
+    let value: Value = response.json().await.map_err(|error| {
+        service(format!(
+            "failed to parse xAI OIDC discovery response as JSON: {}",
+            error.without_url()
+        ))
+    })?;
+    if !value.is_object() {
+        service_bail!("xAI OIDC discovery response was not a JSON object");
     }
     Ok(value)
 }
@@ -305,39 +312,126 @@ fn bind_xai_callback_listener() -> Result<TcpListener> {
         .context("failed to bind xAI OAuth callback listener")
 }
 
-#[derive(Default)]
-struct CallbackResult {
-    code: Option<String>,
-    state: Option<String>,
-    error: Option<String>,
-    error_description: Option<String>,
+#[derive(Debug, Default)]
+pub(crate) struct CallbackResult {
+    pub code: Option<String>,
+    pub state: Option<String>,
+    pub error: Option<String>,
+    pub error_description: Option<String>,
 }
 
-fn wait_for_oauth_callback(
+enum CallbackDisposition {
+    BadRequest,
+    NotFound,
+    Authorized(CallbackResult),
+    AuthorizationError(String),
+}
+
+pub(crate) fn wait_for_oauth_callback(
     listener: TcpListener,
     expected_path: &str,
+    expected_state: &str,
     timeout: Duration,
 ) -> Result<CallbackResult> {
     listener.set_nonblocking(true)?;
-    let deadline = Instant::now() + timeout.max(Duration::from_secs(30));
-    while Instant::now() < deadline {
+    let start = Instant::now();
+    while start.elapsed() < timeout {
         match listener.accept() {
             Ok((mut stream, _addr)) => {
-                stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
-                let mut buffer = [0_u8; 4096];
-                let size = stream.read(&mut buffer).unwrap_or(0);
-                let request = String::from_utf8_lossy(&buffer[..size]);
-                let first_line = request.lines().next().unwrap_or_default();
-                let path = first_line.split_whitespace().nth(1).unwrap_or("/");
-                let result = parse_callback_path(path, expected_path);
-                let ok = result.as_ref().map(|r| r.error.is_none()).unwrap_or(false);
-                write_callback_response(&mut stream, ok)?;
-                if let Ok(result) = result {
-                    return Ok(result);
+                stream.set_nonblocking(false)?;
+                let remaining = timeout.saturating_sub(start.elapsed());
+                if remaining.is_zero() {
+                    break;
+                }
+                let _ = stream.set_read_timeout(Some(remaining.min(Duration::from_secs(2))));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+
+                let mut buffer = Vec::with_capacity(1024);
+                let mut chunk = [0_u8; 1024];
+                let mut complete_headers = false;
+                let mut read_failed = false;
+                while buffer.len() < MAX_CALLBACK_HEADER_BYTES {
+                    match stream.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(size) => {
+                            let take = size.min(MAX_CALLBACK_HEADER_BYTES - buffer.len());
+                            buffer.extend_from_slice(&chunk[..take]);
+                            if buffer.windows(4).any(|window| window == b"\r\n\r\n") {
+                                complete_headers = true;
+                                break;
+                            }
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => {
+                            read_failed = true;
+                            break;
+                        }
+                    }
+                }
+
+                if buffer.is_empty() && !read_failed {
+                    continue;
+                }
+                if !complete_headers {
+                    write_callback_http_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "<html><body><h1>Bad Request</h1></body></html>",
+                    );
+                    continue;
+                }
+
+                let header_end = buffer
+                    .windows(2)
+                    .position(|window| window == b"\r\n")
+                    .unwrap_or(buffer.len());
+                let Some(target) = std::str::from_utf8(&buffer[..header_end])
+                    .ok()
+                    .and_then(parse_get_request_target)
+                else {
+                    write_callback_http_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "<html><body><h1>Bad Request</h1></body></html>",
+                    );
+                    continue;
+                };
+
+                match classify_callback_target(target, expected_path, expected_state) {
+                    CallbackDisposition::BadRequest => {
+                        write_callback_http_response(
+                            &mut stream,
+                            "400 Bad Request",
+                            "<html><body><h1>Bad Request</h1></body></html>",
+                        );
+                    }
+                    CallbackDisposition::NotFound => {
+                        write_callback_http_response(
+                            &mut stream,
+                            "404 Not Found",
+                            "<html><body><h1>Not Found</h1></body></html>",
+                        );
+                    }
+                    CallbackDisposition::Authorized(result) => {
+                        write_callback_http_response(
+                            &mut stream,
+                            "200 OK",
+                            "<html><body><h1>x-search authorization received.</h1>You can close this tab.</body></html>",
+                        );
+                        return Ok(result);
+                    }
+                    CallbackDisposition::AuthorizationError(detail) => {
+                        write_callback_http_response(
+                            &mut stream,
+                            "200 OK",
+                            "<html><body><h1>x-search authorization failed.</h1>You can close this tab.</body></html>",
+                        );
+                        service_bail!("xAI authorization failed: {detail}");
+                    }
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(100));
+                std::thread::sleep(Duration::from_millis(50));
             }
             Err(error) => return Err(error).context("failed while waiting for OAuth callback"),
         }
@@ -345,11 +439,39 @@ fn wait_for_oauth_callback(
     service_bail!("xAI authorization timed out waiting for the local callback")
 }
 
-fn parse_callback_path(path: &str, expected_path: &str) -> Result<CallbackResult> {
-    let url = Url::parse(&format!("http://127.0.0.1{path}"))?;
-    if url.path() != expected_path {
-        bail!("unexpected OAuth callback path: {}", url.path());
+fn parse_get_request_target(request_line: &str) -> Option<&str> {
+    let mut parts = request_line.split_ascii_whitespace();
+    let method = parts.next()?;
+    let target = parts.next()?;
+    let version = parts.next()?;
+    if parts.next().is_some() {
+        return None;
     }
+    if method != "GET"
+        || !version.starts_with("HTTP/")
+        || !target.starts_with('/')
+        || target.starts_with("//")
+    {
+        return None;
+    }
+    Some(target)
+}
+
+fn classify_callback_target(
+    target: &str,
+    expected_path: &str,
+    expected_state: &str,
+) -> CallbackDisposition {
+    let Ok(url) = Url::parse(&format!("http://127.0.0.1{target}")) else {
+        return CallbackDisposition::BadRequest;
+    };
+    if url.host_str() != Some("127.0.0.1") {
+        return CallbackDisposition::BadRequest;
+    }
+    if url.path() != expected_path {
+        return CallbackDisposition::NotFound;
+    }
+
     let mut result = CallbackResult::default();
     for (key, value) in url.query_pairs() {
         match key.as_ref() {
@@ -360,22 +482,81 @@ fn parse_callback_path(path: &str, expected_path: &str) -> Result<CallbackResult
             _ => {}
         }
     }
-    Ok(result)
+
+    if result.state.as_deref() != Some(expected_state) {
+        return CallbackDisposition::BadRequest;
+    }
+
+    let non_empty_error = result
+        .error
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let non_empty_code = result
+        .code
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+
+    if let Some(error_code) = non_empty_error {
+        let raw_detail = result
+            .error_description
+            .as_deref()
+            .filter(|desc| !desc.trim().is_empty())
+            .unwrap_or(error_code);
+        let detail = sanitize_terminal_single_line(raw_detail);
+        let detail = if detail.is_empty() {
+            "authorization error".to_string()
+        } else {
+            detail
+        };
+        return CallbackDisposition::AuthorizationError(detail);
+    }
+
+    if non_empty_code.is_none() {
+        return CallbackDisposition::BadRequest;
+    }
+
+    CallbackDisposition::Authorized(result)
 }
 
-fn write_callback_response(stream: &mut std::net::TcpStream, ok: bool) -> Result<()> {
-    let body = if ok {
-        "<html><body><h1>x-search authorization received.</h1>You can close this tab.</body></html>"
-    } else {
-        "<html><body><h1>x-search authorization failed.</h1>You can close this tab.</body></html>"
-    };
-    write!(
-        stream,
-        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        body.len(),
-        body
-    )?;
-    Ok(())
+fn sanitize_terminal_single_line(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                while let Some(&next) = chars.peek() {
+                    chars.next();
+                    if ('@'..='~').contains(&next) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        if matches!(ch, '\n' | '\r' | '\t') {
+            if !out.ends_with(' ') && !out.is_empty() {
+                out.push(' ');
+            }
+            continue;
+        }
+        if ch.is_control() {
+            continue;
+        }
+        out.push(ch);
+    }
+    out.trim().to_string()
+}
+
+fn write_callback_http_response(stream: &mut std::net::TcpStream, status: &str, body: &str) {
+    let response = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(response.as_bytes());
+    let _ = stream.flush();
 }
 
 fn xai_oauth_authorize_url(
@@ -424,15 +605,24 @@ async fn exchange_xai_oauth_code(
         .body(body)
         .send()
         .await
-        .map_err(|e| service(format!("xAI token exchange failed: {e}")))?;
+        .map_err(|error| {
+            service(format!(
+                "xAI token exchange failed: {}",
+                error.without_url()
+            ))
+        })?;
     let status = response.status();
-    let value: Value = response.json().await.map_err(|e| {
-        service(format!(
-            "failed to parse xAI token exchange response as JSON: {e}"
-        ))
-    })?;
     if !status.is_success() {
         service_bail!("xAI token exchange failed with {status}");
+    }
+    let value: Value = response.json().await.map_err(|error| {
+        service(format!(
+            "failed to parse xAI token exchange response as JSON: {}",
+            error.without_url()
+        ))
+    })?;
+    if !value.is_object() {
+        service_bail!("xAI token exchange response was not a JSON object");
     }
     if value
         .get("access_token")
@@ -487,7 +677,7 @@ fn oauth_pkce_code_verifier() -> String {
     URL_SAFE_NO_PAD.encode(bytes)
 }
 
-fn oauth_pkce_code_challenge(code_verifier: &str) -> String {
+pub(crate) fn oauth_pkce_code_challenge(code_verifier: &str) -> String {
     let digest = Sha256::digest(code_verifier.as_bytes());
     URL_SAFE_NO_PAD.encode(digest)
 }
@@ -566,8 +756,7 @@ async fn refresh_xai_oauth_tokens(
     }
 
     let refresh_token = xai_refresh_token(&auth_store)?;
-    let token_endpoint = token_endpoint(&auth_store, client, endpoints).await?;
-    validate_xai_endpoint_with(&token_endpoint, endpoints)?;
+    let token_endpoint = validated_token_endpoint(&auth_store, client, endpoints).await?;
 
     let body = serde_urlencoded::to_string([
         ("grant_type", "refresh_token"),
@@ -585,15 +774,29 @@ async fn refresh_xai_oauth_tokens(
         .body(body)
         .send()
         .await
-        .map_err(|e| service(format!("failed to refresh xAI OAuth token: {e}")))?;
+        .map_err(|error| {
+            service(format!(
+                "failed to refresh xAI OAuth token: {}",
+                error.without_url()
+            ))
+        })?;
     let status = response.status();
-    let value: Value = response.json().await.map_err(|e| {
+    if !status.is_success() {
+        if matches!(status.as_u16(), 400 | 401) {
+            service_bail!(
+                "xAI OAuth token refresh failed with {status}. Run x-search auth start-oauth-login to re-authenticate."
+            );
+        }
+        service_bail!("xAI OAuth token refresh failed with {status}");
+    }
+    let value: Value = response.json().await.map_err(|error| {
         service(format!(
-            "failed to parse xAI token refresh response as JSON: {e}"
+            "failed to parse xAI token refresh response as JSON: {}",
+            error.without_url()
         ))
     })?;
-    if !status.is_success() {
-        service_bail!("xAI OAuth token refresh failed with {status}");
+    if !value.is_object() {
+        service_bail!("xAI token refresh response was not a JSON object");
     }
 
     let root = auth_store
@@ -608,13 +811,14 @@ async fn refresh_xai_oauth_tokens(
         .get("access_token")
         .and_then(Value::as_str)
         .filter(|token| !token.trim().is_empty())
-        .ok_or_else(|| anyhow!("xAI token refresh response was missing access_token"))?;
+        .ok_or_else(|| service("xAI token refresh response was missing access_token"))?;
     tokens.insert("access_token".to_string(), json!(refreshed_access_token));
     tokens.insert(
         "refresh_token".to_string(),
         json!(value
             .get("refresh_token")
             .and_then(Value::as_str)
+            .filter(|token| !token.trim().is_empty())
             .unwrap_or(&refresh_token)),
     );
     if let Some(id_token) = value.get("id_token").and_then(Value::as_str) {
@@ -639,7 +843,7 @@ async fn refresh_xai_oauth_tokens(
     Ok(())
 }
 
-async fn token_endpoint(
+async fn validated_token_endpoint(
     auth_store: &Value,
     client: &reqwest::Client,
     endpoints: &OauthEndpoints,
@@ -649,7 +853,9 @@ async fn token_endpoint(
         .and_then(Value::as_str)
         .filter(|endpoint| !endpoint.trim().is_empty())
     {
-        return Ok(endpoint.trim().to_string());
+        let endpoint = endpoint.trim().to_string();
+        validate_xai_endpoint_with("token endpoint", &endpoint, endpoints)?;
+        return Ok(endpoint);
     }
 
     let value = xai_oauth_discovery(client, endpoints).await?;
@@ -657,8 +863,12 @@ async fn token_endpoint(
         .get("token_endpoint")
         .and_then(Value::as_str)
         .filter(|endpoint| !endpoint.trim().is_empty())
-        .ok_or_else(|| anyhow!("xAI OIDC discovery response was missing token_endpoint"))?;
-    Ok(endpoint.trim().to_string())
+        .ok_or_else(|| service("xAI OIDC discovery response was missing token_endpoint"))?
+        .trim()
+        .to_string();
+    validate_xai_endpoint_with("token endpoint", &endpoint, endpoints)
+        .map_err(|error| service(error.to_string()))?;
+    Ok(endpoint)
 }
 
 fn auth_file_path(config: &ConfigArgs) -> Result<PathBuf> {
@@ -694,12 +904,25 @@ fn default_config_dir() -> Option<PathBuf> {
 }
 
 fn read_auth_store(auth_file: &Path) -> Result<Value> {
-    let text = fs::read_to_string(auth_file).with_context(|| {
-        format!(
-            "failed to read x-search auth store at {}",
-            auth_file.display()
-        )
-    })?;
+    let text = match fs::read_to_string(auth_file) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(error).with_context(|| {
+                format!(
+                    "x-search auth store was not found at {}. Run x-search auth start-oauth-login to authenticate.",
+                    auth_file.display()
+                )
+            });
+        }
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!(
+                    "failed to read x-search auth store at {}",
+                    auth_file.display()
+                )
+            });
+        }
+    };
     serde_json::from_str(&text).with_context(|| {
         format!(
             "failed to parse x-search auth store at {}",
@@ -751,7 +974,7 @@ fn xai_access_token(auth_store: &Value) -> Result<String> {
         .map(str::to_string)
         .ok_or_else(|| {
             anyhow!(
-                "xAI OAuth state is missing access_token. Run `x-search auth start-oauth-login` to re-authenticate."
+                "xAI OAuth state is missing access_token. Run x-search auth start-oauth-login to re-authenticate."
             )
         })
 }
@@ -765,46 +988,91 @@ fn xai_refresh_token(auth_store: &Value) -> Result<String> {
         .map(str::to_string)
         .ok_or_else(|| {
             anyhow!(
-                "xAI OAuth state is missing refresh_token. Run `x-search auth start-oauth-login` to re-authenticate."
+                "xAI OAuth state is missing refresh_token. Run x-search auth start-oauth-login to re-authenticate."
             )
         })
 }
 
-fn access_token_is_expiring(access_token: &str, skew_seconds: u64) -> bool {
-    let Some(payload) = access_token.split('.').nth(1) else {
+pub(crate) fn access_token_is_expiring(access_token: &str, skew_seconds: u64) -> bool {
+    let Ok(now) = SystemTime::now().duration_since(UNIX_EPOCH) else {
         return false;
     };
+    access_token_is_expiring_at(access_token, now.as_secs(), skew_seconds)
+}
+
+pub(crate) fn access_token_is_expiring_at(
+    access_token: &str,
+    now_secs: u64,
+    skew_seconds: u64,
+) -> bool {
+    let mut parts = access_token.split('.');
+    let (Some(header), Some(payload), Some(_signature), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    if header.is_empty() || payload.is_empty() {
+        return false;
+    }
+    let payload = payload.trim_end_matches('=');
     let Ok(bytes) = URL_SAFE_NO_PAD.decode(payload) else {
         return false;
     };
     let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
         return false;
     };
-    let Some(exp) = value.get("exp").and_then(Value::as_u64) else {
+    let Some(exp_value) = value.get("exp") else {
         return false;
     };
-    let Ok(now) = SystemTime::now().duration_since(UNIX_EPOCH) else {
-        return false;
-    };
-    exp <= now.as_secs().saturating_add(skew_seconds)
+    let deadline = now_secs.saturating_add(skew_seconds);
+    if let Some(exp) = exp_value.as_i64() {
+        if exp < 0 {
+            return true;
+        }
+        return (exp as u64) <= deadline;
+    }
+    if let Some(exp) = exp_value.as_u64() {
+        return exp <= deadline;
+    }
+    if let Some(exp) = exp_value.as_f64() {
+        if !exp.is_finite() {
+            return false;
+        }
+        if exp < 0.0 {
+            return true;
+        }
+        return exp <= (deadline as f64);
+    }
+    false
 }
 
 #[cfg(test)]
-fn validate_xai_endpoint(endpoint: &str) -> Result<()> {
-    validate_xai_endpoint_with(endpoint, &OauthEndpoints::production())
+pub(crate) fn validate_xai_endpoint(kind: &str, endpoint: &str) -> Result<()> {
+    validate_xai_endpoint_with(kind, endpoint, &OauthEndpoints::production())
 }
 
-fn validate_xai_endpoint_with(endpoint: &str, endpoints: &OauthEndpoints) -> Result<()> {
-    let url = Url::parse(endpoint).with_context(|| format!("invalid xAI endpoint: {endpoint}"))?;
+fn validate_xai_endpoint_with(
+    kind: &str,
+    endpoint: &str,
+    endpoints: &OauthEndpoints,
+) -> Result<()> {
+    let url = Url::parse(endpoint).map_err(|_| anyhow!("invalid xAI OAuth {kind}"))?;
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        bail!("xAI OAuth {kind} must not contain credentials, a query, or a fragment");
+    }
     if endpoints.allows_loopback_url(&url) {
         return Ok(());
     }
     if url.scheme() != "https" {
-        bail!("xAI OAuth token endpoint must use https");
+        bail!("xAI OAuth {kind} must use https");
     }
     let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
     if host != "x.ai" && !host.ends_with(".x.ai") {
-        bail!("xAI OAuth token endpoint host must be x.ai or a *.x.ai subdomain");
+        bail!("xAI OAuth {kind} host must be x.ai or a *.x.ai subdomain");
     }
     Ok(())
 }
@@ -815,9 +1083,9 @@ mod tests {
 
     #[test]
     fn validates_xai_endpoint_hosts() {
-        assert!(validate_xai_endpoint("https://auth.x.ai/oauth2/token").is_ok());
-        assert!(validate_xai_endpoint("https://evil.example/token").is_err());
-        assert!(validate_xai_endpoint("http://auth.x.ai/token").is_err());
+        assert!(validate_xai_endpoint("token endpoint", "https://auth.x.ai/oauth2/token").is_ok());
+        assert!(validate_xai_endpoint("token endpoint", "https://evil.example/token").is_err());
+        assert!(validate_xai_endpoint("token endpoint", "http://auth.x.ai/token").is_err());
     }
 
     #[test]
