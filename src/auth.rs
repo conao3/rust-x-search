@@ -1,5 +1,6 @@
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -122,17 +123,57 @@ fn oauth_http_client(timeout: Duration) -> Result<reqwest::Client> {
         .build()?)
 }
 
+fn ensure_config_dir(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder
+            .create(dir)
+            .with_context(|| format!("failed to create {}", dir.display()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(dir).with_context(|| format!("failed to create {}", dir.display()))?;
+    }
+    Ok(())
+}
+
+fn open_private_lock_file(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.create(true).write(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+fn open_private_new_file(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
+}
+
 fn acquire_auth_lock(auth_file: &Path) -> Result<File> {
     let lock_path = auth_file.with_extension("lock");
-    if let Some(parent) = lock_path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create {}", parent.display()))?;
+    if let Some(parent) = lock_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        ensure_config_dir(parent)?;
     }
-    let lock_file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(&lock_path)
+    let lock_file = open_private_lock_file(&lock_path)
         .with_context(|| format!("failed to open {}", lock_path.display()))?;
     lock_file
         .lock()
@@ -872,15 +913,23 @@ async fn validated_token_endpoint(
 }
 
 fn auth_file_path(config: &ConfigArgs) -> Result<PathBuf> {
-    let config_dir = config
-        .config_dir
-        .clone()
-        .or_else(|| {
-            std::env::var_os("X_SEARCH_CONFIG_DIR")
-                .map(PathBuf::from)
-                .filter(|path| !path.as_os_str().is_empty())
-        })
-        .or_else(default_config_dir)
+    auth_file_path_with(config, |key| std::env::var_os(key))
+}
+
+pub(crate) fn auth_file_path_with(
+    config: &ConfigArgs,
+    get_env: impl Fn(&str) -> Option<OsString>,
+) -> Result<PathBuf> {
+    if let Some(dir) = &config.config_dir {
+        if dir.as_os_str().is_empty() || dir.to_string_lossy().trim().is_empty() {
+            bail!("--config-dir must not be empty");
+        }
+        return Ok(dir.join(AUTH_FILE_NAME));
+    }
+    let config_dir = get_env("X_SEARCH_CONFIG_DIR")
+        .filter(|value| !value.is_empty() && !value.to_string_lossy().trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| default_config_dir_with(&get_env))
         .ok_or_else(|| {
             anyhow!(
                 "could not resolve x-search config dir; set --config-dir or X_SEARCH_CONFIG_DIR"
@@ -889,18 +938,20 @@ fn auth_file_path(config: &ConfigArgs) -> Result<PathBuf> {
     Ok(config_dir.join(AUTH_FILE_NAME))
 }
 
-fn default_config_dir() -> Option<PathBuf> {
-    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+fn default_config_dir_with(get_env: &impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    if let Some(xdg) = get_env("XDG_CONFIG_HOME") {
         let xdg = PathBuf::from(xdg);
-        if !xdg.as_os_str().is_empty() {
+        if !xdg.as_os_str().is_empty() && xdg.is_absolute() {
             return Some(xdg.join(DEFAULT_CONFIG_SUBDIR));
         }
     }
-    std::env::var_os("HOME").map(|home| {
-        PathBuf::from(home)
-            .join(".config")
-            .join(DEFAULT_CONFIG_SUBDIR)
-    })
+    get_env("HOME")
+        .filter(|home| !home.is_empty() && !home.to_string_lossy().trim().is_empty())
+        .map(|home| {
+            PathBuf::from(home)
+                .join(".config")
+                .join(DEFAULT_CONFIG_SUBDIR)
+        })
 }
 
 fn read_auth_store(auth_file: &Path) -> Result<Value> {
@@ -931,38 +982,39 @@ fn read_auth_store(auth_file: &Path) -> Result<Value> {
     })
 }
 
-fn write_auth_store(auth_file: &Path, auth_store: &Value) -> Result<()> {
+pub(crate) fn write_auth_store(auth_file: &Path, auth_store: &Value) -> Result<()> {
+    if let Some(parent) = auth_file.parent().filter(|p| !p.as_os_str().is_empty()) {
+        ensure_config_dir(parent)?;
+    }
     let payload = format!("{}\n", serde_json::to_string_pretty(auth_store)?);
     let tmp_path = auth_file.with_file_name(format!(
-        "{}.tmp.{}",
+        "{}.tmp.{}.{}",
         auth_file
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or(AUTH_FILE_NAME),
-        std::process::id()
+        std::process::id(),
+        random_hex(8)
     ));
-    {
-        let mut file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&tmp_path)
+    let result = (|| -> Result<()> {
+        let mut file = open_private_new_file(&tmp_path)
             .with_context(|| format!("failed to create {}", tmp_path.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(fs::Permissions::from_mode(0o600))?;
-        }
         file.write_all(payload.as_bytes())?;
         file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp_path, auth_file).with_context(|| {
+            format!(
+                "failed to replace {} with {}",
+                auth_file.display(),
+                tmp_path.display()
+            )
+        })?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
     }
-    fs::rename(&tmp_path, auth_file).with_context(|| {
-        format!(
-            "failed to replace {} with {}",
-            auth_file.display(),
-            tmp_path.display()
-        )
-    })?;
-    Ok(())
+    result
 }
 
 fn xai_access_token(auth_store: &Value) -> Result<String> {

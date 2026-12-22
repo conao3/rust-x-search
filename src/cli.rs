@@ -56,8 +56,15 @@ pub enum AuthCommand {
 #[derive(Args, Clone, Debug, Default)]
 pub struct ConfigArgs {
     /// Directory that stores auth.json. Defaults to X_SEARCH_CONFIG_DIR, XDG_CONFIG_HOME/x-search, or ~/.config/x-search
-    #[arg(long, env = "X_SEARCH_CONFIG_DIR")]
+    #[arg(long, value_parser = parse_non_empty_path)]
     pub config_dir: Option<PathBuf>,
+}
+
+fn parse_non_empty_path(raw: &str) -> Result<PathBuf, String> {
+    if raw.trim().is_empty() {
+        return Err("--config-dir must not be empty".to_string());
+    }
+    Ok(PathBuf::from(raw))
 }
 
 #[derive(Args, Clone, Debug)]
