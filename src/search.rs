@@ -299,4 +299,80 @@ mod tests {
             json!({"[REDACTED]": ["Bearer [REDACTED]", 21]})
         );
     }
+
+    mod pbt {
+        use proptest::prelude::*;
+
+        use super::*;
+
+        fn arb_json_with_secret(secret: String) -> impl Strategy<Value = Value> {
+            let s1 = secret.clone();
+            let s2 = secret.clone();
+            let leaf = prop_oneof![
+                Just(Value::Null),
+                any::<bool>().prop_map(Value::Bool),
+                any::<i64>().prop_map(|n| json!(n)),
+                "[a-zA-Z0-9 _:/.-]{0,20}".prop_map(Value::String),
+                ("[a-zA-Z0-9 ]{0,10}", "[a-zA-Z0-9 ]{0,10}")
+                    .prop_map(move |(pre, post)| Value::String(format!("{pre}{s1}{post}"))),
+            ];
+            leaf.prop_recursive(3, 32, 6, move |inner| {
+                let key_secret = s2.clone();
+                let key_strategy = prop_oneof![
+                    "[a-zA-Z0-9_-]{1,12}",
+                    "[a-zA-Z0-9_]{0,6}".prop_map(move |prefix| format!("{prefix}{key_secret}")),
+                ];
+                prop_oneof![
+                    prop::collection::vec(inner.clone(), 0..5).prop_map(Value::Array),
+                    prop::collection::btree_map(key_strategy, inner, 0..5)
+                        .prop_map(|map| Value::Object(map.into_iter().collect())),
+                ]
+            })
+        }
+
+        proptest! {
+            #[test]
+            fn redacted_json_never_retains_the_secret(
+                (secret, payload) in "[a-z0-9_-]{6,24}"
+                    .prop_flat_map(|s| (Just(s.clone()), arb_json_with_secret(s)))
+            ) {
+                let redacted = redact_credentials(payload, &secret);
+                let serialized = serde_json::to_string(&redacted).unwrap();
+                prop_assert!(!serialized.contains(&secret), "leaked {secret} in {serialized}");
+            }
+
+            #[test]
+            fn normalize_handles_deduplicates_case_insensitively_and_caps_at_twenty(
+                handles in prop::collection::vec(
+                    (" {0,2}", prop::bool::ANY, "[A-Za-z0-9_]{1,12}", " {0,2}")
+                        .prop_map(|(lpad, at, core, rpad)| {
+                            format!("{lpad}{}{core}{rpad}", if at { "@" } else { "" })
+                        }),
+                    1..28,
+                )
+            ) {
+                let mut distinct = HashSet::new();
+                for raw in &handles {
+                    let trimmed = raw.trim();
+                    let stripped = trimmed.strip_prefix('@').unwrap_or(trimmed);
+                    distinct.insert(stripped.to_ascii_lowercase());
+                }
+                let result = normalize_handles("--allowed-handles", &handles);
+                if distinct.len() > MAX_HANDLES {
+                    prop_assert!(result.is_err());
+                } else {
+                    let out = result.unwrap();
+                    prop_assert_eq!(out.len(), distinct.len());
+                    prop_assert!(out.len() <= MAX_HANDLES);
+                    let mut seen_lower = HashSet::new();
+                    for item in out {
+                        prop_assert!(!item.is_empty());
+                        prop_assert!(!item.starts_with('@'));
+                        prop_assert!(item.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'));
+                        prop_assert!(seen_lower.insert(item.to_ascii_lowercase()));
+                    }
+                }
+            }
+        }
+    }
 }

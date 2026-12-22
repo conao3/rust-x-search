@@ -1136,21 +1136,115 @@ fn validate_xai_endpoint_with(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::collections::HashMap;
+    use std::net::TcpStream;
+    use std::thread;
 
-    #[test]
-    fn validates_xai_endpoint_hosts() {
-        assert!(validate_xai_endpoint("token endpoint", "https://auth.x.ai/oauth2/token").is_ok());
-        assert!(validate_xai_endpoint("token endpoint", "https://evil.example/token").is_err());
-        assert!(validate_xai_endpoint("token endpoint", "http://auth.x.ai/token").is_err());
+    use base64::engine::general_purpose::URL_SAFE;
+
+    use super::*;
+    use crate::error::classify;
+
+    fn make_jwt(payload: &Value, padded: bool) -> String {
+        let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"RS256","typ":"JWT"}"#);
+        let raw_payload = serde_json::to_vec(payload).unwrap();
+        let body = if padded {
+            URL_SAFE.encode(raw_payload)
+        } else {
+            URL_SAFE_NO_PAD.encode(raw_payload)
+        };
+        format!("{header}.{body}.sig")
     }
 
     #[test]
-    fn treats_non_jwt_tokens_as_not_expiring() {
-        assert!(!access_token_is_expiring(
-            "opaque-token",
-            XAI_REFRESH_SKEW_SECONDS
+    fn validates_xai_endpoint_hosts_components_and_kind_labels() {
+        assert!(validate_xai_endpoint("token endpoint", "https://auth.x.ai/oauth2/token").is_ok());
+        assert!(validate_xai_endpoint("authorization endpoint", "https://x.ai/authorize").is_ok());
+
+        let bad_host =
+            validate_xai_endpoint("authorization endpoint", "https://evil.example/authorize")
+                .unwrap_err()
+                .to_string();
+        assert!(bad_host.contains("authorization endpoint"), "{bad_host}");
+
+        let bad_scheme = validate_xai_endpoint("token endpoint", "http://auth.x.ai/token")
+            .unwrap_err()
+            .to_string();
+        assert!(bad_scheme.contains("token endpoint"), "{bad_scheme}");
+
+        for url in [
+            "https://user:pass@auth.x.ai/oauth2/token",
+            "https://auth.x.ai/oauth2/token?leak=1",
+            "https://auth.x.ai/oauth2/token#frag",
+        ] {
+            let err = validate_xai_endpoint("token endpoint", url)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("credentials, a query, or a fragment"),
+                "{url}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn checks_jwt_expiry_boundaries_padding_and_numeric_formats() {
+        let now = 1_700_000_000_u64;
+        let skew = XAI_REFRESH_SKEW_SECONDS;
+
+        assert!(!access_token_is_expiring_at("opaque-token", now, skew));
+        assert!(!access_token_is_expiring_at("two.parts", now, skew));
+        assert!(!access_token_is_expiring_at(
+            "four.parts.extra.tail",
+            now,
+            skew
         ));
+
+        assert!(access_token_is_expiring_at(
+            &make_jwt(&json!({"exp": now - 1}), false),
+            now,
+            skew
+        ));
+        assert!(access_token_is_expiring_at(
+            &make_jwt(&json!({"exp": now + skew}), true),
+            now,
+            skew
+        ));
+        assert!(!access_token_is_expiring_at(
+            &make_jwt(&json!({"exp": now + skew + 1}), true),
+            now,
+            skew
+        ));
+
+        assert!(access_token_is_expiring_at(
+            &make_jwt(&json!({"exp": -1}), false),
+            now,
+            skew
+        ));
+        assert!(access_token_is_expiring_at(
+            &make_jwt(&json!({"exp": -12.5}), false),
+            now,
+            skew
+        ));
+        assert!(access_token_is_expiring_at(
+            &make_jwt(&json!({"exp": (now + skew) as f64}), false),
+            now,
+            skew
+        ));
+        assert!(!access_token_is_expiring_at(
+            &make_jwt(&json!({"exp": (now + skew) as f64 + 0.5}), false),
+            now,
+            skew
+        ));
+    }
+
+    #[test]
+    fn matches_rfc7636_pkce_s256_vector() {
+        let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+        assert_eq!(
+            oauth_pkce_code_challenge(verifier),
+            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        );
     }
 
     #[test]
@@ -1164,5 +1258,195 @@ mod tests {
         });
         assert_eq!(xai_access_token(&store).unwrap(), "access");
         assert_eq!(xai_refresh_token(&store).unwrap(), "refresh");
+    }
+
+    #[test]
+    fn callback_listener_ignores_noise_and_accepts_delayed_fragmented_request() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let client_thread = thread::spawn(move || {
+            // 1. Empty connection immediately closed
+            drop(TcpStream::connect(addr).unwrap());
+
+            let send = |req: &str| -> String {
+                let mut stream = TcpStream::connect(addr).unwrap();
+                stream.write_all(req.as_bytes()).unwrap();
+                let mut resp = String::new();
+                stream.read_to_string(&mut resp).unwrap();
+                resp
+            };
+
+            // 2. Unrelated path -> 404 Not Found
+            let favicon = send("GET /favicon.ico HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+            assert!(
+                favicon.starts_with("HTTP/1.1 404 Not Found\r\n"),
+                "{favicon}"
+            );
+            assert!(favicon.contains("Cache-Control: no-store\r\n"), "{favicon}");
+
+            // 3. Mismatched state even with error + ANSI escape -> 400 Bad Request, keeps waiting
+            let bad_state = send(
+                "GET /callback?state=wrong&error=access_denied&error_description=%1B%5B31mFake HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            );
+            assert!(
+                bad_state.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+                "{bad_state}"
+            );
+
+            // 4. Authority-injection target -> 400 Bad Request
+            let authority_bypass =
+                send("GET @evil.example/callback?code=x&state=expected-state HTTP/1.1\r\n\r\n");
+            assert!(
+                authority_bypass.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+                "{authority_bypass}"
+            );
+
+            // 5. Missing both code and error with matching state -> 400 Bad Request
+            let missing_params =
+                send("GET /callback?state=expected-state HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+            assert!(
+                missing_params.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+                "{missing_params}"
+            );
+
+            // 6. Real callback: 100ms delay after connect (macOS O_NONBLOCK simulation) + split TCP segments
+            let mut stream = TcpStream::connect(addr).unwrap();
+            stream.set_nodelay(true).unwrap();
+            thread::sleep(Duration::from_millis(100));
+            stream.write_all(b"GET /callback?code=valid-code&").unwrap();
+            thread::sleep(Duration::from_millis(40));
+            stream
+                .write_all(b"state=expected-state HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                .unwrap();
+            let mut ok_resp = String::new();
+            stream.read_to_string(&mut ok_resp).unwrap();
+            assert!(ok_resp.starts_with("HTTP/1.1 200 OK\r\n"), "{ok_resp}");
+        });
+
+        let callback = wait_for_oauth_callback(
+            listener,
+            XAI_OAUTH_REDIRECT_PATH,
+            "expected-state",
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        client_thread.join().unwrap();
+        assert_eq!(callback.code.as_deref(), Some("valid-code"));
+    }
+
+    #[test]
+    fn callback_sanitizes_ansi_escapes_on_authenticated_oauth_error() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let client_thread = thread::spawn(move || {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            stream
+                .write_all(
+                    b"GET /callback?state=expected&error=access_denied&error_description=%1B%5B31mDenied%1B%5B0m%0Ainjected HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+                )
+                .unwrap();
+            let mut resp = String::new();
+            let _ = stream.read_to_string(&mut resp);
+        });
+
+        let err = wait_for_oauth_callback(
+            listener,
+            XAI_OAUTH_REDIRECT_PATH,
+            "expected",
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+        client_thread.join().unwrap();
+
+        let classified = classify(err);
+        assert_eq!(classified.exit_code(), 254);
+        assert!(
+            classified.message().contains("Denied injected"),
+            "{classified}"
+        );
+        assert!(!classified.message().contains('\x1b'), "{classified}");
+        assert!(!classified.message().contains('\n'), "{classified}");
+    }
+
+    #[test]
+    fn auth_store_enforces_private_permissions_and_cleans_up_temp_files_on_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let config_dir = temp.path().join("nested").join("x-search");
+        let auth_file = config_dir.join("auth.json");
+
+        write_auth_store(&auth_file, &json!({"version": 1})).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = fs::metadata(&config_dir).unwrap().permissions().mode() & 0o777;
+            let file_mode = fs::metadata(&auth_file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700);
+            assert_eq!(file_mode, 0o600);
+        }
+
+        // Force fs::rename failure by pointing auth_file at an existing directory
+        let directory_target = temp.path().join("is_a_dir");
+        fs::create_dir(&directory_target).unwrap();
+        assert!(write_auth_store(&directory_target, &json!({"version": 1})).is_err());
+
+        let leftovers: Vec<_> = fs::read_dir(temp.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+    }
+
+    #[test]
+    fn config_dir_resolution_rejects_empty_and_relative_xdg_fallbacks() {
+        let env_from = |pairs: &[(&str, &str)]| {
+            let map: HashMap<String, OsString> = pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), OsString::from(*v)))
+                .collect();
+            move |key: &str| map.get(key).cloned()
+        };
+
+        // Empty X_SEARCH_CONFIG_DIR, relative XDG_CONFIG_HOME, empty HOME -> error (no CWD fallback)
+        let res = auth_file_path_with(
+            &ConfigArgs::default(),
+            env_from(&[
+                ("X_SEARCH_CONFIG_DIR", ""),
+                ("XDG_CONFIG_HOME", "relative/xdg"),
+                ("HOME", ""),
+            ]),
+        );
+        assert!(res.is_err());
+
+        // Relative XDG_CONFIG_HOME falls back to absolute HOME
+        let res = auth_file_path_with(
+            &ConfigArgs::default(),
+            env_from(&[("XDG_CONFIG_HOME", "relative/xdg"), ("HOME", "/home/alice")]),
+        )
+        .unwrap();
+        assert_eq!(res, PathBuf::from("/home/alice/.config/x-search/auth.json"));
+
+        // Absolute XDG_CONFIG_HOME overrides HOME
+        let res = auth_file_path_with(
+            &ConfigArgs::default(),
+            env_from(&[("XDG_CONFIG_HOME", "/xdg/root"), ("HOME", "/home/alice")]),
+        )
+        .unwrap();
+        assert_eq!(res, PathBuf::from("/xdg/root/x-search/auth.json"));
+
+        // Non-empty X_SEARCH_CONFIG_DIR overrides XDG_CONFIG_HOME
+        let res = auth_file_path_with(
+            &ConfigArgs::default(),
+            env_from(&[
+                ("X_SEARCH_CONFIG_DIR", "/custom/store"),
+                ("XDG_CONFIG_HOME", "/xdg/root"),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(res, PathBuf::from("/custom/store/auth.json"));
     }
 }

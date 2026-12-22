@@ -218,9 +218,90 @@ pub(crate) fn table(title: &str, value: &Value, out: &mut String) {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
     use serde_json::json;
 
     use super::*;
+
+    fn assert_closed_uniform_tables(rendered: &str) {
+        assert!(
+            !rendered.chars().any(char::is_control)
+                || rendered
+                    .chars()
+                    .filter(|c| c.is_control())
+                    .all(|c| c == '\n'),
+            "table output contained non-newline control characters: {rendered:?}"
+        );
+        let lines: Vec<&str> = rendered.lines().collect();
+        assert!(!lines.is_empty(), "expected at least one rendered line");
+
+        let mut blocks: Vec<Vec<&str>> = Vec::new();
+        for line in lines {
+            if !line.is_empty() && line.bytes().all(|b| b == b'-') {
+                blocks.push(vec![line]);
+            } else {
+                blocks
+                    .last_mut()
+                    .expect("table output must begin with a top border")
+                    .push(line);
+            }
+        }
+
+        for block in blocks {
+            assert!(
+                block.len() >= 3,
+                "each table block needs top, title, and bottom: {block:?}"
+            );
+            let expected_width = block[0].width();
+            for line in &block {
+                assert_eq!(
+                    line.width(),
+                    expected_width,
+                    "misaligned block:\n{rendered}"
+                );
+            }
+            let bottom = *block.last().unwrap();
+            assert!(
+                bottom.starts_with('+')
+                    && bottom.ends_with('+')
+                    && bottom.bytes().all(|b| b == b'+' || b == b'-'),
+                "unclosed bottom border: {bottom:?}\n{rendered}"
+            );
+        }
+    }
+
+    fn arb_text() -> impl Strategy<Value = String> {
+        prop::collection::vec(
+            prop_oneof![
+                any::<char>(),
+                Just('\x1b'),
+                Just('\r'),
+                Just('\n'),
+                Just('\t'),
+                Just('日'),
+                Just('本'),
+                Just('🦀'),
+            ],
+            0..24,
+        )
+        .prop_map(|chars| chars.into_iter().collect())
+    }
+
+    fn arb_json() -> impl Strategy<Value = Value> {
+        let leaf = prop_oneof![
+            Just(Value::Null),
+            any::<bool>().prop_map(Value::Bool),
+            any::<i64>().prop_map(|n| json!(n)),
+            arb_text().prop_map(Value::String),
+        ];
+        leaf.prop_recursive(3, 32, 6, |inner| {
+            prop_oneof![
+                prop::collection::vec(inner.clone(), 0..5).prop_map(Value::Array),
+                prop::collection::btree_map(arb_text(), inner, 0..5)
+                    .prop_map(|map| { Value::Object(map.into_iter().collect()) }),
+            ]
+        })
+    }
 
     #[test]
     fn text_puts_scalars_on_one_line_and_lists_under_their_key() {
@@ -239,10 +320,27 @@ mod tests {
     }
 
     #[test]
-    fn table_aligns_wide_characters() {
+    fn table_aligns_wide_characters_and_closes_empty_objects() {
         let mut out = String::new();
-        table("SearchPosts", &json!({"Text": "本文\nab"}), &mut out);
-        let widths: Vec<usize> = out.lines().map(UnicodeWidthStr::width).collect();
-        assert!(widths.windows(2).all(|pair| pair[0] == pair[1]), "{out}");
+        table(
+            "SearchPosts",
+            &json!({"Text": "本文\r\n\x1b[31mab", "Empty": {}}),
+            &mut out,
+        );
+        assert_closed_uniform_tables(&out);
+        assert!(!out.contains('\x1b'));
+        assert!(!out.contains('\r'));
+    }
+
+    proptest! {
+        #[test]
+        fn table_blocks_keep_uniform_width_and_closed_borders(
+            title in arb_text(),
+            value in arb_json(),
+        ) {
+            let mut out = String::new();
+            table(&title, &value, &mut out);
+            assert_closed_uniform_tables(&out);
+        }
     }
 }

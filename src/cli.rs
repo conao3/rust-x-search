@@ -166,12 +166,42 @@ pub enum AuthMode {
 
 #[cfg(test)]
 mod tests {
-    use clap::CommandFactory;
+    use clap::{CommandFactory, Parser};
 
     use super::*;
 
     #[test]
     fn parser_definition_is_consistent() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn boolean_flag_pairs_let_the_last_flag_win() {
+        let parse_login = |extra: &[&str]| {
+            let mut argv = vec!["x-search", "auth", "start-oauth-login"];
+            argv.extend_from_slice(extra);
+            match Cli::try_parse_from(argv).unwrap().command {
+                Command::Auth(AuthCommand::StartOauthLogin(args)) => !args.no_open_browser,
+                _ => unreachable!(),
+            }
+        };
+        assert!(parse_login(&[]));
+        assert!(parse_login(&["--open-browser"]));
+        assert!(!parse_login(&["--no-open-browser"]));
+        assert!(parse_login(&["--no-open-browser", "--open-browser"]));
+        assert!(!parse_login(&["--open-browser", "--no-open-browser"]));
+
+        let parse_dry_run = |extra: &[&str]| {
+            let mut argv = vec!["x-search", "post", "search-posts", "--query", "q"];
+            argv.extend_from_slice(extra);
+            match Cli::try_parse_from(argv).unwrap().command {
+                Command::Post(PostCommand::SearchPosts(args)) => args.dry_run,
+                _ => unreachable!(),
+            }
+        };
+        assert!(!parse_dry_run(&[]));
+        assert!(parse_dry_run(&["--dry-run"]));
+        assert!(!parse_dry_run(&["--dry-run", "--no-dry-run"]));
+        assert!(parse_dry_run(&["--no-dry-run", "--dry-run"]));
     }
 }

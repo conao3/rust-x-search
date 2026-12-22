@@ -268,9 +268,19 @@ pub(crate) fn prepare_with_stdin(
 
 #[cfg(test)]
 mod tests {
+    use std::io::Cursor;
+
+    use clap::CommandFactory;
     use serde_json::json;
 
     use super::*;
+    use crate::cli::Cli;
+
+    fn root_command() -> Command {
+        let mut root = Cli::command();
+        root.build();
+        root
+    }
 
     #[test]
     fn pascal_case_joins_kebab_words() {
@@ -283,6 +293,148 @@ mod tests {
         assert_eq!(
             pascal_case_keys(json!({ "output_text": "a", "usage": { "input_tokens": 1 } })),
             json!({ "OutputText": "a", "Usage": { "InputTokens": 1 } })
+        );
+    }
+
+    #[test]
+    fn ignores_argv0_for_file_expansion_and_utf8_validation() {
+        let root = root_command();
+        #[cfg(unix)]
+        let argv0 = {
+            use std::os::unix::ffi::OsStringExt;
+            OsString::from_vec(vec![b'f', b'i', b'l', b'e', b':', b'/', b'/', 0xff])
+        };
+        #[cfg(not(unix))]
+        let argv0 = OsString::from("file:///nonexistent-binary-path");
+
+        let prepared = prepare_with_stdin(
+            &root,
+            vec![
+                argv0.clone(),
+                OsString::from("post"),
+                OsString::from("search-posts"),
+                OsString::from("help"),
+            ],
+            &mut Cursor::new(""),
+        )
+        .unwrap();
+        assert_eq!(prepared[0], argv0);
+        assert_eq!(prepared[3], OsString::from("--help"));
+    }
+
+    #[test]
+    fn reads_inherited_stdin_for_dev_stdin_and_rejects_reuse() {
+        let root = root_command();
+        let prepared = prepare_with_stdin(
+            &root,
+            vec![
+                OsString::from("x-search"),
+                OsString::from("post"),
+                OsString::from("search-posts"),
+                OsString::from("--query"),
+                OsString::from("file:///dev/stdin"),
+            ],
+            &mut Cursor::new("--dry-run-like query"),
+        )
+        .unwrap();
+        assert_eq!(
+            prepared,
+            vec![
+                OsString::from("x-search"),
+                OsString::from("post"),
+                OsString::from("search-posts"),
+                OsString::from("--query=--dry-run-like query"),
+            ]
+        );
+
+        let duplicate = prepare_with_stdin(
+            &root,
+            vec![
+                OsString::from("x-search"),
+                OsString::from("post"),
+                OsString::from("search-posts"),
+                OsString::from("--query"),
+                OsString::from("file:///dev/stdin"),
+                OsString::from("--system-prompt=file:///dev/stdin"),
+            ],
+            &mut Cursor::new("once"),
+        )
+        .unwrap_err();
+        assert_eq!(duplicate.exit_code(), 252);
+    }
+
+    #[test]
+    fn expands_hyphen_prefixed_paramfiles_and_stops_at_double_dash() {
+        let root = root_command();
+        let dir = tempfile::tempdir().unwrap();
+        let query_file = dir.path().join("query.txt");
+        fs::write(&query_file, "--dry-run").unwrap();
+        let uri = format!("file://{}", query_file.display());
+
+        let prepared = prepare_with_stdin(
+            &root,
+            vec![
+                OsString::from("x-search"),
+                OsString::from("post"),
+                OsString::from("search-posts"),
+                OsString::from("--query"),
+                OsString::from(&uri),
+                OsString::from("--"),
+                OsString::from("file:///definitely/does/not/exist"),
+                OsString::from("help"),
+            ],
+            &mut Cursor::new(""),
+        )
+        .unwrap();
+        assert_eq!(
+            prepared,
+            vec![
+                OsString::from("x-search"),
+                OsString::from("post"),
+                OsString::from("search-posts"),
+                OsString::from("--query=--dry-run"),
+                OsString::from("--"),
+                OsString::from("file:///definitely/does/not/exist"),
+                OsString::from("help"),
+            ]
+        );
+    }
+
+    #[test]
+    fn rewrites_leaf_help_only_when_trailing_and_without_unknown_flags() {
+        let root = root_command();
+        let run_prepare = |tokens: &[&str]| {
+            prepare_with_stdin(
+                &root,
+                tokens.iter().map(OsString::from).collect(),
+                &mut Cursor::new(""),
+            )
+            .unwrap()
+        };
+
+        assert_eq!(
+            run_prepare(&[
+                "x-search",
+                "--output",
+                "table",
+                "post",
+                "search-posts",
+                "help"
+            ])
+            .last(),
+            Some(&OsString::from("--help"))
+        );
+        assert_eq!(
+            run_prepare(&["x-search", "post", "search-posts", "--bogus", "help"]).last(),
+            Some(&OsString::from("help"))
+        );
+        assert_eq!(
+            run_prepare(&["x-search", "post", "search-posts", "help", "extra"])[3],
+            OsString::from("help")
+        );
+        assert_eq!(
+            run_prepare(&["x-search", "post", "search-posts", "--query", "help"]).last(),
+            Some(&OsString::from("help"))
         );
     }
 }
