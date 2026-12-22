@@ -20,17 +20,15 @@ jobs:
   ci:
     name: Format, lint, test, and build
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
       - uses: cachix/install-nix-action@v32.1.1
-      - name: Check formatting
-        run: nix develop --command cargo fmt --all -- --check
-      - name: Lint
-        run: nix develop --command cargo clippy --locked --all-targets -- -D warnings
-      - name: Test
-        run: nix develop --command cargo test --locked
-      - name: Build release binary
-        run: nix develop --command cargo build --locked --release
+      - name: Check Nix and Rust formatting
+        run: nix fmt -- --ci
+      - name: Run check suite
+        run: nix develop --command make check
+      - name: Build Nix package
+        run: nix build

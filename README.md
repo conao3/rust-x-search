@@ -1,35 +1,63 @@
-<p align="center"><img src="docs/assets/banner.png" alt="x-search: Search X posts from the command line with the xAI x_search tool" width="880"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/conao3/rust-x-search/master/docs/assets/banner.png" alt="x-search: Search X posts from the command line with the xAI x_search tool" width="880"></p>
 
 <p align="center"><strong>Search X posts from the command line with the xAI x_search tool</strong></p>
 
-<p align="center"><a href="LICENSE"><img src="https://img.shields.io/github/license/conao3/rust-x-search" alt="License"></a> <a href="https://github.com/conao3/rust-x-search/stargazers"><img src="https://img.shields.io/github/stars/conao3/rust-x-search?style=flat" alt="GitHub stars"></a></p>
+<p align="center"><a href="https://github.com/conao3/rust-x-search/actions/workflows/ci.yml"><img src="https://github.com/conao3/rust-x-search/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <a href="https://crates.io/crates/x-search"><img src="https://img.shields.io/crates/v/x-search" alt="crates.io"></a> <a href="LICENSE"><img src="https://img.shields.io/github/license/conao3/rust-x-search" alt="License"></a> <a href="https://github.com/conao3/rust-x-search/stargazers"><img src="https://img.shields.io/github/stars/conao3/rust-x-search?style=flat" alt="GitHub stars"></a></p>
 
-<p align="center"><a href="#installation">Installation</a> | <a href="#command-line">Command line</a> | <a href="#usage">Usage</a> | <a href="#development">Development</a> | <a href="#license">License</a></p>
+<p align="center"><a href="#installation">Installation</a> | <a href="#command-line">Command line</a> | <a href="#oauth-login">OAuth login</a> | <a href="#usage">Usage</a> | <a href="#development">Development</a> | <a href="#license">License</a></p>
 
-<h1>x-search</h1>
+# x-search
 
-`x-search` is a small CLI wrapper around the xAI Responses API `x_search` tool. It runs the xAI OAuth loopback login itself and stores its own credentials, so it does not depend on any other tool.
+Querying live X posts from shell scripts or terminal workflows usually means switching to a browser or writing boilerplate around the xAI Responses API, PKCE loopback OAuth, token refresh, and citation extraction. `x-search` handles xAI OAuth login, token refresh, and `x_search` requests in a single standalone binary and returns structured answers with post URLs.
 
-By default it uses:
+Run it in one command with Nix (using `XAI_API_KEY` when set, or stored xAI OAuth credentials from `~/.config/x-search/auth.json`):
 
-1. `XAI_API_KEY`, when set.
-2. xAI OAuth credentials from `~/.config/x-search/auth.json`, when no API key is set.
+```sh
+nix run github:conao3/rust-x-search -- post search-posts \
+  --from-date 2026-05-01 \
+  --query "Cite specific X posts about Rust 1.89 File::lock stabilization"
+```
+
+Before (raw `curl` plumbing against `/v1/responses`):
+
+```text
+1. Provision an API key or build a custom OIDC + PKCE loopback client and token refresh lock.
+2. Hand-write the nested Responses API JSON payload with tools=[{"type":"x_search", ...}].
+3. Walk output[].content[].annotations[] and top-level citations[] to deduplicate post URLs.
+```
+
+After (`x-search` JSON output, ready for `jq` or `--output text` / `--output table`):
+
+```json
+{
+  "Text": "Rust 1.89 stabilized File::lock and File::try_lock in std::fs, replacing external file-locking crates for advisory locks.",
+  "Citations": [
+    "https://x.com/rustlang/status/1953480000000000000"
+  ]
+}
+```
 
 ## Installation
 
-With `cargo`:
+Run directly without installing via Nix:
 
 ```sh
-cargo install x-search
+nix run github:conao3/rust-x-search -- post search-posts --query "What are people saying about xAI?"
 ```
 
-With Nix (run the binary directly from the source tree):
+Open an interactive shell with `x-search` on `PATH`:
 
 ```sh
 nix shell github:conao3/rust-x-search
 ```
 
-Or enter the project dev shell and build locally:
+Install from crates.io with `cargo`:
+
+```sh
+cargo install x-search
+```
+
+Or clone the repository and install from the Nix development shell:
 
 ```sh
 git clone https://github.com/conao3/rust-x-search
@@ -37,17 +65,22 @@ cd rust-x-search
 nix develop -c cargo install --path .
 ```
 
-After install, make sure `~/.cargo/bin` is on your `PATH` so `x-search` is found.
+When installing with `cargo`, ensure `~/.cargo/bin` is on your `PATH`.
 
 ## Command line
 
 Commands follow the AWS CLI grammar: `x-search [global options] <command> <subcommand> [--parameter value ...]`.
 
-- Every parameter is named. Lists are space-separated (`--allowed-handles xai grok`). Booleans come in pairs (`--image-understanding` / `--no-image-understanding`). A value starting with `file://` is read from that file, and `file:///dev/stdin` reads standard input.
+- Every parameter is named (`--kebab-case`) with no positional arguments. Lists are space-separated (`--allowed-handles xai grok`). Boolean flags come in pairs (`--image-understanding` / `--no-image-understanding`, `--dry-run` / `--no-dry-run`, `--open-browser` / `--no-open-browser`, `--force` / `--no-force`, `--include-response` / `--no-include-response`) where the last flag wins.
+- Any parameter value starting with `file://` (before `--`) loads its content from that file. `file:///dev/stdin` reads from inherited standard input once per command, so piped input over SSH works without reopening `/dev/stdin`.
 - Global options: `--output json|text|table` (default `json`), `--debug`, `--version`.
 - `help` works at every level: `x-search help`, `x-search post help`, `x-search post search-posts help`.
-- Output keys are PascalCase.
-- Exit codes: 0 success, 252 invalid command or parameter, 254 xAI returned an error or could not be reached (including search timeouts), 255 other failures such as missing credentials.
+- Output keys use `PascalCase`.
+- Exit codes:
+  - `0`: success.
+  - `252`: invalid command syntax or parameter value.
+  - `254`: xAI or OAuth service error (HTTP error status, search or OAuth timeout, refusal without output text, callback authorization failure).
+  - `255`: local failure (missing or unreadable credentials, malformed API key, corrupt `auth.json`).
 
 ## OAuth login
 
@@ -57,21 +90,24 @@ Start or reuse an xAI Grok OAuth login:
 x-search auth start-oauth-login
 ```
 
-On a remote machine, print the URL instead of opening a browser:
+On a remote machine over SSH, forward the callback port from your local machine and suppress browser launch on the remote host:
 
 ```sh
+ssh -L 56121:127.0.0.1:56121 <remote-host>
 x-search auth start-oauth-login --no-open-browser
 ```
 
-Force a fresh OAuth flow even when credentials already exist:
+Force a fresh OAuth flow even when valid credentials already exist:
 
 ```sh
 x-search auth start-oauth-login --force --no-open-browser
 ```
 
-The authorization URL and progress messages go to stderr; the result is printed as `{"AuthFile": "...", "Result": "LoggedIn" | "AlreadyLoggedIn"}`.
+Set `--timeout-seconds <1..86400>` (default `20`) to adjust the OAuth HTTP request timeout. The local callback listener waits `max(timeout_seconds * 9, 180)` seconds for the browser redirect.
 
-Check credential state without printing tokens:
+The authorization URL and progress messages go to stderr; stdout prints `{"AuthFile": "...", "Result": "LoggedIn" | "AlreadyLoggedIn"}`.
+
+Check stored credential status without printing tokens:
 
 ```sh
 x-search auth get-oauth-status
@@ -79,99 +115,82 @@ x-search auth get-oauth-status
 
 It prints `AuthFile`, `OauthConfigured`, and `AccessTokenExpiring`.
 
-OAuth state is written to `~/.config/x-search/auth.json`. The location can be overridden with `--config-dir` or `X_SEARCH_CONFIG_DIR`; if neither is set, `$XDG_CONFIG_HOME/x-search` is used when `XDG_CONFIG_HOME` is set.
+OAuth state is stored at `~/.config/x-search/auth.json` by default. Resolution order:
+
+1. `--config-dir <path>`
+2. `X_SEARCH_CONFIG_DIR` (when non-empty)
+3. `$XDG_CONFIG_HOME/x-search` (when `XDG_CONFIG_HOME` is an absolute path)
+4. `$HOME/.config/x-search`
 
 ## Usage
 
-Use OAuth credentials from the auth store:
+Search with automatic credential selection (`XAI_API_KEY` first, then stored OAuth):
 
 ```sh
-x-search post search-posts --query "What are people saying about Hermes Agent on X?"
+x-search post search-posts --query "What are people saying about Hermes Agent on X? Cite specific X posts."
 ```
 
-Force OAuth explicitly:
+Select OAuth or an API key explicitly, or read the key from a custom environment variable:
 
 ```sh
-x-search post search-posts --auth oauth --query "Hermes Agent"
+x-search post search-posts --auth oauth --query "Cite specific X posts about xAI"
+
+export CUSTOM_XAI_KEY=...
+x-search post search-posts --auth api-key --api-key-env CUSTOM_XAI_KEY --query "Cite specific X posts about xAI"
 ```
 
-Use an API key explicitly:
-
-```sh
-export XAI_API_KEY=...
-x-search post search-posts --auth api-key --query "Hermes Agent"
-```
-
-Useful filters:
+Filter by handles, date range, image/video analysis, model, or custom base URL:
 
 ```sh
 x-search post search-posts --allowed-handles sample_news --from-date 2026-05-01 --query "Release notes"
 x-search post search-posts --excluded-handles sample_feed --query "Release notes"
-x-search post search-posts --image-understanding --query "AI posts with screenshots"
-x-search post search-posts --include-response --query "What are people saying about xAI?"
+x-search post search-posts --image-understanding --video-understanding --query "Product demos with screenshots or clips"
+x-search post search-posts --model grok-4.3 --base-url https://api.x.ai/v1 --include-response --query "xAI announcements"
 ```
 
-Dates must use `YYYY-MM-DD`. The start date is inclusive and the end date is exclusive (midnight UTC); to search a single day, set the end date to the following day. Use at most 20 distinct handles in either the allowed or excluded list, not both. Handles may contain ASCII letters, digits, or underscores. A leading `@` is optional, and duplicate handles are collapsed case-insensitively. Use `--query=VALUE` or `--system-prompt=VALUE` if the value begins with a hyphen.
+`--base-url` overrides `XAI_BASE_URL`, which in turn overrides the default `https://api.x.ai/v1`. The base URL must be an `http` or `https` URL without credentials, a query string, or a fragment.
 
-Preview the exact JSON body without reading credentials, opening a browser, or making any network request:
+Dates use `YYYY-MM-DD`. `--from-date` is inclusive and `--to-date` is exclusive (midnight UTC); set `--to-date` to the following day to search a single day. Pass up to 20 distinct handles in either `--allowed-handles` or `--excluded-handles` (not both). Handles accept ASCII letters, digits, and underscores with an optional leading `@`, and deduplicate case-insensitively. Use `--query=VALUE` or `file://` if a literal value starts with a hyphen.
+
+Preview the exact wire JSON body without reading credentials or making network requests:
 
 ```sh
 x-search post search-posts --dry-run --allowed-handles @sample_news \
   --from-date 2026-05-01 --to-date 2026-05-02 --query "Release notes"
 ```
 
-The preview always prints the body as JSON in the API's field names, regardless of `--output`. It contains the query and system prompt, but no URL, request headers, or credentials.
+`--dry-run` validates parameters and the base URL, then prints the request body as JSON using the API's field names regardless of `--output`.
 
-The output is `{"Text": "...", "Citations": ["https://x.com/..."]}`; `--include-response` adds the full API response (credential echoes redacted and keys converted to PascalCase) as `Response`. `--output text` prints the answer followed by a `Citations:` list; pipe the JSON into `jq -r .Text` to print only the answer.
+Standard output is `{"Text": "...", "Citations": ["https://x.com/..."]}`. `--include-response` adds the full API payload (with echoed credentials replaced by `[REDACTED]` and keys converted to `PascalCase`) under `Response`. `--output text` prints the answer, a `Citations:` list, and (when `--include-response` is passed) a `Response:` JSON block; pipe `--output json` into `jq -r .Text` when you want only the answer text.
 
-Citations combine top-level URLs and structured response annotations, without duplicates. Table output displays the answer and citations in separate rows; JSON is best for inspecting the full response.
-
-The CLI sends a single Responses API request and does not automatically retry or follow redirects. Set `--timeout-seconds` to change the 120-second HTTP timeout. Errors report the HTTP status without printing the server's error body. `--debug` logs request progress without printing request content.
-
-The request contains:
-
-- model: `grok-4.3` by default (`--model`)
-- system prompt: `--system-prompt`
-- tool: `x_search`
-- optional filters: `allowed_x_handles` (`--allowed-handles`), `excluded_x_handles` (`--excluded-handles`), `from_date`, `to_date`, `enable_image_understanding`, `enable_video_understanding`
+`x-search` sends a single Responses API request without automatic retries or redirect following. Adjust the 120-second HTTP timeout with `--timeout-seconds <1..86400>`. Upstream failures report the HTTP status without echoing server error bodies, and `--debug` logs request progress to stderr without printing URLs, payloads, or credentials.
 
 ## OAuth behavior
 
-When using `x-search auth start-oauth-login`, the CLI runs an xAI OAuth loopback flow:
+During `x-search auth start-oauth-login`, the CLI:
 
-- discovers xAI OAuth endpoints from `https://auth.x.ai/.well-known/openid-configuration`
-- starts a local callback listener on `127.0.0.1:56121/callback`, falling back to another local port if needed
-- uses PKCE (`S256`), state, and nonce
-- opens the authorization URL unless `--no-open-browser` is passed
-- exchanges the callback code for access and refresh tokens
-- writes the result to `~/.config/x-search/auth.json` with owner-only temp-file permissions on Unix
+- fetches endpoints from `https://auth.x.ai/.well-known/openid-configuration` and verifies `https` on `x.ai` or `*.x.ai`
+- binds `127.0.0.1:56121/callback`, falling back to an ephemeral loopback port when `56121` is busy
+- generates PKCE (`S256`), `state`, and `nonce` values
+- opens the browser unless `--no-open-browser` is active
+- ignores stray local requests with mismatched paths or `state` values while waiting for the callback
+- exchanges the authorization code for access and refresh tokens and writes `auth.json` atomically (`0o700` directory and `0o600` file permissions on Unix)
 
-When using `--auth oauth` or the automatic OAuth fallback, the CLI:
-
-- reads tokens from `~/.config/x-search/auth.json` (or `--config-dir`/`X_SEARCH_CONFIG_DIR`)
-- refreshes the access token when a JWT `exp` claim is within 120 seconds
-- writes refreshed tokens back to `auth.json`
-- validates the OAuth token endpoint host before sending a refresh token
-
-The CLI does not print access tokens or refresh tokens.
+During `--auth oauth` or `--auth auto` fallback, the CLI refreshes the token under an exclusive lock whenever the JWT `exp` claim is within 120 seconds and validates the token endpoint host before sending the refresh token.
 
 ## Development
 
 ```sh
-nix develop -c cargo fmt --check
-nix develop -c cargo check
-nix develop -c cargo clippy --all-targets -- -D warnings
-nix develop -c cargo test
+nix fmt -- --ci
+nix develop --command make check
+nix build
 ```
 
-The CLI integration tests use a loopback HTTP fixture and synthetic credentials. They do not require access to xAI.
+All unit, `proptest`, and CLI integration tests run offline against loopback HTTP mocks and synthetic tokens. See [AGENTS.md](AGENTS.md) for architecture and security invariants.
 
 ## Release
 
-After CI passes on `master`, run [release.yml](.github/workflows/release.yml)
-with a `patch`, `minor`, or `major` bump. The workflow verifies the package,
-pushes the version commit and tag together, publishes to crates.io using
-OIDC Trusted Publishing, and creates a GitHub Release with generated notes.
+After CI passes on `master`, trigger [release.yml](.github/workflows/release.yml) with a `patch`, `minor`, or `major` bump. The workflow runs `make check` and `cargo publish --locked --dry-run`, pushes the version commit and tag atomically, publishes to crates.io via OIDC Trusted Publishing, and creates a GitHub Release with generated release notes at https://github.com/conao3/rust-x-search/releases.
 
 ```sh
 gh workflow run release.yml --repo conao3/rust-x-search --ref master -f version_bump=patch

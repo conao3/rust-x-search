@@ -18,6 +18,8 @@ env:
   CRATE: x-search
   VERSION_FILES: Cargo.toml Cargo.lock
   DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+  CARGO_BUILD_JOBS: '2'
+  RUST_TEST_THREADS: '2'
 defaults:
   run:
     shell: bash
@@ -48,6 +50,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           current=$(nix develop --command cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == env.CRATE) | .version')
+          if [[ ! "$current" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Current crate version '$current' is not strict X.Y.Z SemVer."
+            exit 1
+          fi
           IFS=. read -r major minor patch <<< "$current"
           case "$BUMP" in
             major) version="$((major + 1)).0.0" ;;
@@ -70,6 +76,8 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           read -ra files <<< "$VERSION_FILES"
           git commit -m "Bump version to $VERSION" -- "${files[@]}"
+      - name: Run check suite
+        run: nix develop --command make check
       - name: Verify crate
         run: nix develop --command cargo publish --locked --dry-run
       - name: Bundle the version commit
@@ -163,4 +171,9 @@ jobs:
       - env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.check.outputs.version }}
-        run: gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$CRATE v$VERSION" --generate-notes
+        run: |
+          if gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "GitHub Release v$VERSION already exists."
+          else
+            gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$CRATE v$VERSION" --generate-notes
+          fi
