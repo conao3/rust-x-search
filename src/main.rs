@@ -58,6 +58,7 @@ async fn run() -> error::Result<()> {
     let (name, response) = match cli.command {
         Command::Post(PostCommand::SearchPosts(args)) => {
             let body = search::request_body(&args)?;
+            let url = search::responses_url(&selected_base_url(&args))?;
             if args.dry_run {
                 return write_output(&output::render(
                     "SearchPostsRequest",
@@ -68,7 +69,6 @@ async fn run() -> error::Result<()> {
                     OutputFormat::Json,
                 )?);
             }
-            let url = search::responses_url(&selected_base_url(&args))?;
             let output = search_posts(&args, url, body, cli.debug)
                 .await
                 .map_err(classify)?;
@@ -172,6 +172,11 @@ async fn search_posts(
     let value = search::redact_credentials(value, &bearer_token);
     let (text, citations) = search::extract_response(&value);
     if text.trim().is_empty() && !args.include_response {
+        if search::has_refusal(&value) {
+            service_bail!(
+                "xAI API returned a refusal without output text; rerun with --include-response to inspect the raw response"
+            );
+        }
         service_bail!(
             "response did not contain output text; rerun with --include-response to inspect the raw response"
         );
@@ -212,12 +217,28 @@ fn selected_base_url(args: &SearchPostsArgs) -> String {
 }
 
 fn text_response(output: &SearchPostsOutput) -> String {
-    let mut text = format!("{}\n", output.text);
+    let sanitized_text = output::sanitize_text(&output.text);
+    let mut text = String::new();
+    if !sanitized_text.is_empty() || (output.citations.is_empty() && output.response.is_none()) {
+        text.push_str(&format!("{sanitized_text}\n"));
+    }
     if !output.citations.is_empty() {
-        text.push_str("\nCitations:\n");
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str("Citations:\n");
         for citation in &output.citations {
             text.push_str(&format!("- {citation}\n"));
         }
+    }
+    if let Some(response) = &output.response {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str("Response:\n");
+        let rendered = serde_json::to_string_pretty(response).unwrap_or_default();
+        text.push_str(&output::sanitize_text(&rendered));
+        text.push('\n');
     }
     text
 }

@@ -13,6 +13,12 @@ pub fn request_body(args: &SearchPostsArgs) -> Result<Value> {
     if args.query.trim().is_empty() {
         return Err(parameter("--query must not be empty"));
     }
+    if args.model.trim().is_empty() {
+        return Err(parameter("--model must not be empty"));
+    }
+    if args.api_key_env.trim().is_empty() {
+        return Err(parameter("--api-key-env must not be empty"));
+    }
 
     let from = date("--from-date", args.from_date.as_deref())?;
     let to = date("--to-date", args.to_date.as_deref())?;
@@ -74,7 +80,7 @@ fn date(flag: &str, input: Option<&str>) -> Result<Option<NaiveDate>> {
         .transpose()
 }
 
-fn normalize_handles<'a>(flag: &str, handles: &'a [String]) -> Result<Vec<&'a str>> {
+pub(crate) fn normalize_handles<'a>(flag: &str, handles: &'a [String]) -> Result<Vec<&'a str>> {
     let mut seen = HashSet::new();
     let mut normalized = Vec::new();
     for handle in handles {
@@ -86,7 +92,7 @@ fn normalize_handles<'a>(flag: &str, handles: &'a [String]) -> Result<Vec<&'a st
                 .all(|b| b.is_ascii_alphanumeric() || b == b'_')
         {
             return Err(parameter(format!(
-                "{flag} requires handles containing only letters, digits or underscores, with an optional leading @"
+                "{flag} requires handles containing only letters, digits, or underscores, with an optional leading @"
             )));
         }
         if seen.insert(handle.to_ascii_lowercase()) {
@@ -104,7 +110,7 @@ fn normalize_handles<'a>(flag: &str, handles: &'a [String]) -> Result<Vec<&'a st
 pub fn responses_url(base: &str) -> Result<Url> {
     let invalid = || {
         parameter(
-            "the API base URL must be an HTTP(S) URL without credentials, a query or a fragment",
+            "the API base URL must be an HTTP(S) URL without credentials, a query, or a fragment",
         )
     };
     let mut url = Url::parse(base).map_err(|_| invalid())?;
@@ -122,6 +128,16 @@ pub fn responses_url(base: &str) -> Result<Url> {
         .pop_if_empty()
         .push("responses");
     Ok(url)
+}
+
+pub fn has_refusal(raw: &Value) -> bool {
+    raw.get("refusal")
+        .and_then(Value::as_str)
+        .is_some_and(|text| !text.trim().is_empty())
+        || array(raw.get("output"))
+            .filter(|item| has_optional_type(item, "message"))
+            .flat_map(|item| array(item.get("content")))
+            .any(|chunk| chunk.get("type").and_then(Value::as_str) == Some("refusal"))
 }
 
 pub fn extract_response(raw: &Value) -> (String, Vec<String>) {
@@ -158,12 +174,14 @@ pub fn extract_response(raw: &Value) -> (String, Vec<String>) {
         .chain(annotations)
         .map(str::trim)
         .filter(|url| !url.chars().any(|c| c.is_whitespace() || c.is_control()))
-        .filter(|url| {
-            Url::parse(url)
-                .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.host().is_some())
+        .filter_map(|raw_url| {
+            let parsed = Url::parse(raw_url).ok()?;
+            if !matches!(parsed.scheme(), "http" | "https") || parsed.host().is_none() {
+                return None;
+            }
+            let normalized = parsed.to_string();
+            seen.insert(normalized.clone()).then_some(normalized)
         })
-        .filter(|&url| seen.insert(url))
-        .map(str::to_owned)
         .collect();
 
     (text, citations)
@@ -224,7 +242,7 @@ mod tests {
                 "type": "output_text",
                 "text": "Nested answer",
                 "annotations": [
-                    {"type": "url_citation", "url": "https://example.invalid/second"},
+                    {"type": "url_citation", "url": "https://EXAMPLE.invalid/second"},
                     {"type": "url_citation", "url": "https://example.invalid/third"},
                     {"type": "file_citation", "url": "https://example.invalid/ignored"},
                     {"type": "url_citation", "url": "javascript:example"}

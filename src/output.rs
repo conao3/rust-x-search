@@ -16,6 +16,26 @@ pub struct Response {
     pub text: Option<String>,
 }
 
+pub fn sanitize_text(input: &str) -> String {
+    input
+        .chars()
+        .filter(|&ch| ch == '\n' || ch == '\t' || !ch.is_control())
+        .collect()
+}
+
+fn sanitize_single_line(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '\t' => out.push_str("    "),
+            '\n' => out.push(' '),
+            ch if ch.is_control() => {}
+            ch => out.push(ch),
+        }
+    }
+    out
+}
+
 pub fn render(title: &str, response: Response, format: OutputFormat) -> Result<String> {
     let value = response.value;
     Ok(match format {
@@ -26,7 +46,7 @@ pub fn render(title: &str, response: Response, format: OutputFormat) -> Result<S
             out
         }
         OutputFormat::Text => match response.text {
-            Some(text) => text,
+            Some(text) => sanitize_text(&text),
             None => {
                 let mut out = String::new();
                 text(&value, None, &mut out);
@@ -46,7 +66,7 @@ fn scalar(value: &Value) -> String {
         Value::Null => "None".to_string(),
         Value::Bool(true) => "True".to_string(),
         Value::Bool(false) => "False".to_string(),
-        Value::String(string) => string.clone(),
+        Value::String(string) => sanitize_text(string),
         other => other.to_string(),
     }
 }
@@ -58,7 +78,7 @@ fn is_scalar(value: &Value) -> bool {
 fn line(label: Option<&str>, values: Vec<String>, out: &mut String) {
     let mut fields = Vec::new();
     if let Some(label) = label {
-        fields.push(label.to_uppercase());
+        fields.push(sanitize_single_line(&label.to_uppercase()));
     }
     fields.extend(values);
     out.push_str(&fields.join("\t"));
@@ -99,7 +119,10 @@ fn cell_lines(value: &Value) -> Vec<String> {
         Value::Array(items) => items.iter().map(scalar).collect::<Vec<_>>().join("\n"),
         value => scalar(value),
     };
-    let rendered = rendered.replace('\t', "    ");
+    let rendered = sanitize_text(&rendered).replace('\t', "    ");
+    if rendered.is_empty() {
+        return vec![String::new()];
+    }
     let lines: Vec<String> = rendered.lines().map(str::to_string).collect();
     if lines.is_empty() {
         vec![String::new()]
@@ -112,7 +135,8 @@ fn pad(value: &str, width: usize) -> String {
     format!("{value}{}", " ".repeat(width.saturating_sub(value.width())))
 }
 
-fn table(title: &str, value: &Value, out: &mut String) {
+pub(crate) fn table(title: &str, value: &Value, out: &mut String) {
+    let clean_title = sanitize_single_line(title);
     match value {
         Value::Object(map) => {
             let rows: Vec<(String, Vec<String>)> = map
@@ -121,7 +145,7 @@ fn table(title: &str, value: &Value, out: &mut String) {
                     is_scalar(value)
                         || matches!(value, Value::Array(items) if items.iter().all(is_scalar))
                 })
-                .map(|(key, value)| (key.clone(), cell_lines(value)))
+                .map(|(key, value)| (sanitize_single_line(key), cell_lines(value)))
                 .collect();
             let key_width = rows.iter().map(|(key, _)| key.width()).max().unwrap_or(0);
             let value_width = rows
@@ -129,15 +153,15 @@ fn table(title: &str, value: &Value, out: &mut String) {
                 .flat_map(|(_, lines)| lines.iter().map(|line| line.width()))
                 .max()
                 .unwrap_or(0);
-            let inner = (key_width + value_width + 5).max(title.width() + 2);
+            let inner = (key_width + value_width + 5).max(clean_title.width() + 2);
             let value_width = inner - key_width - 5;
             out.push_str(&format!("{}\n", "-".repeat(inner + 2)));
-            let left = (inner - title.width()) / 2;
+            let left = (inner - clean_title.width()) / 2;
             out.push_str(&format!(
                 "|{}{}{}|\n",
                 " ".repeat(left),
-                title,
-                " ".repeat(inner - title.width() - left)
+                clean_title,
+                " ".repeat(inner - clean_title.width() - left)
             ));
             let border = format!(
                 "+{}+{}+\n",
@@ -157,6 +181,8 @@ fn table(title: &str, value: &Value, out: &mut String) {
                     }
                 }
                 out.push_str(&border);
+            } else {
+                out.push_str(&format!("+{}+\n", "-".repeat(inner)));
             }
             for (key, value) in map.iter().filter(|(_, value)| match value {
                 Value::Object(_) => true,
@@ -168,7 +194,7 @@ fn table(title: &str, value: &Value, out: &mut String) {
         }
         Value::Array(items) if !items.iter().all(is_scalar) => {
             for item in items {
-                table(title, item, out);
+                table(&clean_title, item, out);
             }
         }
         value => {
@@ -178,9 +204,9 @@ fn table(title: &str, value: &Value, out: &mut String) {
                 .map(|line| line.width())
                 .max()
                 .unwrap_or(0)
-                .max(title.width());
+                .max(clean_title.width());
             out.push_str(&format!("{}\n", "-".repeat(width + 4)));
-            out.push_str(&format!("| {} |\n", pad(title, width)));
+            out.push_str(&format!("| {} |\n", pad(&clean_title, width)));
             out.push_str(&format!("+{}+\n", "-".repeat(width + 2)));
             for line in lines {
                 out.push_str(&format!("| {} |\n", pad(&line, width)));
@@ -192,29 +218,30 @@ fn table(title: &str, value: &Value, out: &mut String) {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use serde_json::json;
+
+    use super::*;
 
     #[test]
     fn text_puts_scalars_on_one_line_and_lists_under_their_key() {
         let value = json!({
-            "Channel": "email",
-            "Sealed": false,
-            "Attachments": [{"Path": "a.pdf", "Bytes": 3}],
-            "To": ["a@example.com", "b@example.com"],
+            "Model": "grok-4.3",
+            "OauthConfigured": false,
+            "Usage": [{"InputTokens": 12, "OutputTokens": 3}],
+            "Citations": ["https://x.com/xai/status/1", "https://x.com/xai/status/2"],
         });
         let mut out = String::new();
         text(&value, None, &mut out);
         assert_eq!(
             out,
-            "email\tFalse\nATTACHMENTS\ta.pdf\t3\nTO\ta@example.com\tb@example.com\n"
+            "grok-4.3\tFalse\nUSAGE\t12\t3\nCITATIONS\thttps://x.com/xai/status/1\thttps://x.com/xai/status/2\n"
         );
     }
 
     #[test]
     fn table_aligns_wide_characters() {
         let mut out = String::new();
-        table("Review", &json!({"Body": "本文\nab"}), &mut out);
+        table("SearchPosts", &json!({"Text": "本文\nab"}), &mut out);
         let widths: Vec<usize> = out.lines().map(UnicodeWidthStr::width).collect();
         assert!(widths.windows(2).all(|pair| pair[0] == pair[1]), "{out}");
     }

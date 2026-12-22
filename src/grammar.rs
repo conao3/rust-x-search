@@ -1,4 +1,6 @@
-use std::{ffi::OsString, fs};
+use std::ffi::OsString;
+use std::fs;
+use std::io::{self, Read};
 
 use clap::{builder::ValueRange, Arg, Command};
 use serde_json::Value;
@@ -30,28 +32,42 @@ pub fn pascal_case_keys(value: Value) -> Value {
     }
 }
 
-fn expand_file_value(token: &str) -> Result<String> {
-    let (prefix, value) = match token.split_once('=') {
-        Some((name, value)) if name.starts_with("--") => (format!("{name}="), value),
-        _ => (String::new(), token),
-    };
-    match value.strip_prefix("file://") {
-        Some(path) => {
-            let content = fs::read_to_string(path).map_err(|error| {
-                parameter(format!(
-                    "Error parsing parameter: Unable to load paramfile {value}: {error}"
-                ))
-            })?;
-            Ok(format!("{prefix}{content}"))
+fn load_paramfile(
+    uri: &str,
+    path: &str,
+    stdin: &mut impl Read,
+    stdin_used: &mut bool,
+) -> Result<String> {
+    if path == "/dev/stdin" {
+        if *stdin_used {
+            return Err(parameter(
+                "Error parsing parameter: file:///dev/stdin cannot be read more than once",
+            ));
         }
-        None => Ok(token.to_string()),
+        *stdin_used = true;
+        let mut content = String::new();
+        stdin.read_to_string(&mut content).map_err(|error| {
+            parameter(format!(
+                "Error parsing parameter: Unable to load paramfile {uri}: {error}"
+            ))
+        })?;
+        return Ok(content);
     }
+    fs::read_to_string(path).map_err(|error| {
+        parameter(format!(
+            "Error parsing parameter: Unable to load paramfile {uri}: {error}"
+        ))
+    })
 }
 
-fn find_long<'a>(command: &'a Command, name: &str) -> Option<&'a Arg> {
+fn find_long<'a>(command: &'a Command, root: &'a Command, name: &str) -> Option<&'a Arg> {
     command
         .get_arguments()
         .find(|arg| arg.get_long() == Some(name))
+        .or_else(|| {
+            root.get_arguments()
+                .find(|arg| arg.is_global_set() && arg.get_long() == Some(name))
+        })
 }
 
 fn value_range(arg: &Arg) -> ValueRange {
@@ -64,57 +80,190 @@ fn value_range(arg: &Arg) -> ValueRange {
     })
 }
 
-/// Expands `file://` values and rewrites a trailing `help` on an operation into `--help`.
-pub fn prepare(root: &Command, raw: Vec<OsString>) -> Result<Vec<String>> {
-    let mut argv = Vec::new();
-    for token in raw {
-        let token = token
-            .into_string()
-            .map_err(|token| parameter(format!("argument is not UTF-8: {token:?}")))?;
-        argv.push(if argv.is_empty() {
-            token
-        } else {
-            expand_file_value(&token)?
-        });
+fn into_utf8(token: OsString) -> Result<String> {
+    token
+        .into_string()
+        .map_err(|token| parameter(format!("argument is not UTF-8: {token:?}")))
+}
+
+/// Expands `file://` values before `--` and rewrites a trailing `help` on a leaf operation into `--help`.
+pub fn prepare(root: &Command, raw: Vec<OsString>) -> Result<Vec<OsString>> {
+    let stdin = io::stdin();
+    let mut handle = stdin.lock();
+    prepare_with_stdin(root, raw, &mut handle)
+}
+
+pub(crate) fn prepare_with_stdin(
+    root: &Command,
+    raw: Vec<OsString>,
+    stdin: &mut impl Read,
+) -> Result<Vec<OsString>> {
+    if raw.is_empty() {
+        return Ok(Vec::new());
     }
+
+    let mut out = Vec::with_capacity(raw.len());
+    out.push(raw[0].clone());
 
     let mut command = root;
     let mut path = Vec::new();
+    let mut saw_unknown = false;
+    let mut stdin_used = false;
     let mut index = 1;
-    while index < argv.len() {
-        let token = argv[index].clone();
-        if token == "--" {
+
+    while index < raw.len() {
+        if raw[index] == "--" {
+            out.push(OsString::from("--"));
+            out.extend_from_slice(&raw[index + 1..]);
             break;
         }
-        if let Some(name) = token.strip_prefix("--") {
-            if let Some(arg) = find_long(command, name) {
-                let range = value_range(arg);
-                let mut taken = 0;
-                while range.takes_values()
-                    && index + 1 < argv.len()
-                    && taken < range.max_values()
-                    && !argv[index + 1].starts_with("--")
-                    && (range.min_values() > 0
-                        || arg
-                            .get_possible_values()
-                            .iter()
-                            .any(|value| value.matches(&argv[index + 1], false)))
-                {
-                    index += 1;
-                    taken += 1;
-                }
+
+        let token = into_utf8(raw[index].clone())?;
+
+        if let Some((flag, inline_value)) =
+            token.split_once('=').filter(|(f, _)| f.starts_with("--"))
+        {
+            let name = &flag[2..];
+            if find_long(command, root, name).is_none() && !matches!(name, "help" | "version") {
+                saw_unknown = true;
             }
-        } else if !token.starts_with('-') {
-            if let Some(subcommand) = command.find_subcommand(&token) {
-                command = subcommand;
-                path.push(token);
-            } else if token == "help" && !command.has_subcommands() && !path.is_empty() {
-                argv[index] = "--help".to_string();
+            if let Some(file_path) = inline_value.strip_prefix("file://") {
+                let content = load_paramfile(inline_value, file_path, stdin, &mut stdin_used)?;
+                out.push(OsString::from(format!("{flag}={content}")));
+            } else {
+                out.push(OsString::from(token));
             }
+            index += 1;
+            continue;
         }
+
+        if let Some(name) = token.strip_prefix("--") {
+            if let Some(arg) = find_long(command, root, name) {
+                let range = value_range(arg);
+                if range.takes_values() && range.max_values() == 1 {
+                    if index + 1 < raw.len() && raw[index + 1] != "--" {
+                        let next_token = into_utf8(raw[index + 1].clone())?;
+                        if let Some(file_path) = next_token.strip_prefix("file://") {
+                            let content =
+                                load_paramfile(&next_token, file_path, stdin, &mut stdin_used)?;
+                            out.push(OsString::from(format!("--{name}={content}")));
+                            index += 2;
+                            continue;
+                        }
+                        if !next_token.starts_with('-')
+                            && (range.min_values() > 0
+                                || arg
+                                    .get_possible_values()
+                                    .iter()
+                                    .any(|value| value.matches(&next_token, false)))
+                        {
+                            out.push(OsString::from(token));
+                            out.push(OsString::from(next_token));
+                            index += 2;
+                            continue;
+                        }
+                    }
+                    out.push(OsString::from(token));
+                    index += 1;
+                    continue;
+                }
+
+                if range.takes_values() {
+                    let flag_pos = out.len();
+                    out.push(OsString::from(&token));
+                    let mut taken = 0;
+                    while index + 1 < raw.len()
+                        && taken < range.max_values()
+                        && raw[index + 1] != "--"
+                    {
+                        let next_token = into_utf8(raw[index + 1].clone())?;
+                        if next_token.starts_with('-') {
+                            break;
+                        }
+                        if !(range.min_values() > 0
+                            || arg
+                                .get_possible_values()
+                                .iter()
+                                .any(|value| value.matches(&next_token, false)))
+                        {
+                            break;
+                        }
+                        index += 1;
+                        taken += 1;
+                        if let Some(file_path) = next_token.strip_prefix("file://") {
+                            let content =
+                                load_paramfile(&next_token, file_path, stdin, &mut stdin_used)?;
+                            let next_is_boundary = index + 1 >= raw.len()
+                                || raw[index + 1] == "--"
+                                || raw[index + 1].to_string_lossy().starts_with('-');
+                            if taken == 1 && content.starts_with('-') && next_is_boundary {
+                                out[flag_pos] = OsString::from(format!("--{name}={content}"));
+                            } else {
+                                out.push(OsString::from(content));
+                            }
+                        } else {
+                            out.push(OsString::from(next_token));
+                        }
+                    }
+                    index += 1;
+                    continue;
+                }
+
+                out.push(OsString::from(token));
+                index += 1;
+                continue;
+            }
+
+            if !matches!(name, "help" | "version") {
+                saw_unknown = true;
+            }
+            out.push(OsString::from(token));
+            index += 1;
+            continue;
+        }
+
+        if token.starts_with('-') {
+            if !matches!(token.as_str(), "-h" | "-V") {
+                saw_unknown = true;
+            }
+            out.push(OsString::from(token));
+            index += 1;
+            continue;
+        }
+
+        if let Some(file_path) = token.strip_prefix("file://") {
+            let content = load_paramfile(&token, file_path, stdin, &mut stdin_used)?;
+            saw_unknown = true;
+            out.push(OsString::from(content));
+            index += 1;
+            continue;
+        }
+
+        if let Some(subcommand) = command.find_subcommand(&token) {
+            command = subcommand;
+            path.push(token.clone());
+            out.push(OsString::from(token));
+            index += 1;
+            continue;
+        }
+
+        if !saw_unknown
+            && token == "help"
+            && !command.has_subcommands()
+            && !path.is_empty()
+            && index + 1 == raw.len()
+        {
+            out.push(OsString::from("--help"));
+            index += 1;
+            continue;
+        }
+
+        saw_unknown = true;
+        out.push(OsString::from(token));
         index += 1;
     }
-    Ok(argv)
+
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -125,8 +274,8 @@ mod tests {
 
     #[test]
     fn pascal_case_joins_kebab_words() {
-        assert_eq!(pascal_case("manifest-file"), "ManifestFile");
-        assert_eq!(pascal_case("cc"), "Cc");
+        assert_eq!(pascal_case("search-posts"), "SearchPosts");
+        assert_eq!(pascal_case("start-oauth-login"), "StartOauthLogin");
     }
 
     #[test]

@@ -209,7 +209,7 @@ pub(crate) async fn start_oauth_login_with(
     login_args: &StartOauthLoginArgs,
     endpoints: &OauthEndpoints,
 ) -> Result<StartOauthLoginOutput> {
-    let client = oauth_http_client(Duration::from_secs(login_args.timeout_seconds.max(20)))?;
+    let client = oauth_http_client(Duration::from_secs(login_args.timeout_seconds))?;
     let auth_file = auth_file_path(&login_args.config)?;
     if !login_args.force {
         if let Ok(auth_store) = read_auth_store(&auth_file) {
@@ -273,7 +273,7 @@ pub(crate) async fn start_oauth_login_with(
     eprintln!("Waiting for callback on {redirect_uri}");
     eprintln!("If this runs over SSH, forward the callback port to this machine.");
 
-    if login_args.open_browser && !login_args.no_open_browser {
+    if !login_args.no_open_browser {
         if webbrowser::open(&authorize_url).is_ok() {
             eprintln!("Browser opened for xAI authorization.");
         } else {
@@ -746,7 +746,7 @@ pub(crate) async fn resolve_runtime_credentials_with(
         AuthMode::ApiKey => resolve_api_key_credentials(args),
         AuthMode::Oauth => resolve_oauth_credentials(args, timeout, endpoints).await,
         AuthMode::Auto => {
-            if std::env::var_os(&args.api_key_env).is_some() {
+            if std::env::var_os(args.api_key_env.trim()).is_some() {
                 resolve_api_key_credentials(args)
             } else {
                 resolve_oauth_credentials(args, timeout, endpoints).await
@@ -756,12 +756,17 @@ pub(crate) async fn resolve_runtime_credentials_with(
 }
 
 fn resolve_api_key_credentials(args: &SearchPostsArgs) -> Result<String> {
-    let bearer_token = std::env::var(&args.api_key_env)
-        .with_context(|| format!("{} is not set or is not valid UTF-8", args.api_key_env))?;
-    if bearer_token.trim().is_empty() {
-        bail!("{} is empty", args.api_key_env);
+    let env_name = args.api_key_env.trim();
+    let raw = std::env::var(env_name)
+        .with_context(|| format!("{env_name} is not set or is not valid UTF-8"))?;
+    let bearer_token = raw.trim();
+    if bearer_token.is_empty() {
+        bail!("{env_name} is empty");
     }
-    Ok(bearer_token)
+    if bearer_token.chars().any(char::is_control) {
+        bail!("{env_name} contains control characters");
+    }
+    Ok(bearer_token.to_string())
 }
 
 async fn resolve_oauth_credentials(

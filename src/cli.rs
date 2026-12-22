@@ -113,12 +113,15 @@ pub struct SearchPostsArgs {
     /// System prompt sent before the user query
     #[arg(long, default_value = DEFAULT_SYSTEM_PROMPT)]
     pub system_prompt: String,
-    /// HTTP timeout in seconds (must be positive)
-    #[arg(long, default_value_t = 120, value_parser = clap::value_parser!(u64).range(1..))]
+    /// HTTP timeout in seconds (1 to 86400)
+    #[arg(long, default_value_t = 120, value_parser = clap::value_parser!(u64).range(1..=86_400))]
     pub timeout_seconds: u64,
     /// Print the JSON request body without reading credentials or contacting xAI
-    #[arg(long)]
+    #[arg(long, overrides_with = "no_dry_run")]
     pub dry_run: bool,
+    /// Turn off --dry-run
+    #[arg(long, overrides_with = "dry_run")]
+    pub no_dry_run: bool,
     /// Add the full API response (keys converted to PascalCase) as Response
     #[arg(long, overrides_with = "no_include_response")]
     pub include_response: bool,
@@ -138,13 +141,13 @@ pub struct StartOauthLoginArgs {
     #[arg(long, overrides_with = "force")]
     pub no_force: bool,
     /// Open the authorization URL in a browser (on by default)
-    #[arg(long, default_value_t = true)]
+    #[arg(long, overrides_with = "no_open_browser")]
     pub open_browser: bool,
     /// Only print the authorization URL to stderr
-    #[arg(long)]
+    #[arg(long, overrides_with = "open_browser")]
     pub no_open_browser: bool,
-    /// OAuth HTTP timeout in seconds. The callback wait is nine times this, at least 180 seconds
-    #[arg(long, default_value_t = 20)]
+    /// OAuth HTTP timeout in seconds (1 to 86400). The callback wait is nine times this, at least 180 seconds
+    #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u64).range(1..=86_400))]
     pub timeout_seconds: u64,
 }
 
