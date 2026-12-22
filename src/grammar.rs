@@ -1,12 +1,13 @@
 use std::{ffi::OsString, fs};
 
 use clap::{builder::ValueRange, Arg, Command};
+use serde_json::Value;
 
 use crate::error::{parameter, Result};
 
-pub fn pascal_case(kebab: &str) -> String {
-    kebab
-        .split('-')
+pub fn pascal_case(input: &str) -> String {
+    input
+        .split(['_', '-'])
         .map(|word| {
             let mut chars = word.chars();
             match chars.next() {
@@ -15,6 +16,18 @@ pub fn pascal_case(kebab: &str) -> String {
             }
         })
         .collect()
+}
+
+pub fn pascal_case_keys(value: Value) -> Value {
+    match value {
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(key, value)| (pascal_case(&key), pascal_case_keys(value)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.into_iter().map(pascal_case_keys).collect()),
+        value => value,
+    }
 }
 
 fn expand_file_value(token: &str) -> Result<String> {
@@ -106,11 +119,21 @@ pub fn prepare(root: &Command, raw: Vec<OsString>) -> Result<Vec<String>> {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     #[test]
     fn pascal_case_joins_kebab_words() {
         assert_eq!(pascal_case("manifest-file"), "ManifestFile");
         assert_eq!(pascal_case("cc"), "Cc");
+    }
+
+    #[test]
+    fn converts_response_keys_to_pascal_case() {
+        assert_eq!(
+            pascal_case_keys(json!({ "output_text": "a", "usage": { "input_tokens": 1 } })),
+            json!({ "OutputText": "a", "Usage": { "InputTokens": 1 } })
+        );
     }
 }

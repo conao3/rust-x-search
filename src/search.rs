@@ -4,8 +4,8 @@ use chrono::NaiveDate;
 use serde_json::{json, Map, Value};
 use url::Url;
 
+use crate::cli::SearchPostsArgs;
 use crate::error::{parameter, Result};
-use crate::SearchPostsArgs;
 
 const MAX_HANDLES: usize = 20;
 

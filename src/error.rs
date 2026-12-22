@@ -42,3 +42,34 @@ pub fn target(message: impl Into<String>) -> Error {
 pub fn other(message: impl Into<String>) -> Error {
     Error::Other(message.into())
 }
+
+#[derive(Debug)]
+pub struct ServiceError(pub String);
+
+impl fmt::Display for ServiceError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ServiceError {}
+
+pub fn service(message: impl Into<String>) -> anyhow::Error {
+    anyhow::Error::new(ServiceError(message.into()))
+}
+
+#[macro_export]
+macro_rules! service_bail {
+    ($($arg:tt)*) => {
+        return Err($crate::error::service(format!($($arg)*)))
+    };
+}
+
+pub fn classify(error: anyhow::Error) -> Error {
+    let message = format!("{error:#}");
+    if error.chain().any(|cause| cause.is::<ServiceError>()) {
+        target(message)
+    } else {
+        other(message)
+    }
+}
