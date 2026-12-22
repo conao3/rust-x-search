@@ -19,7 +19,7 @@
       imports = [ inputs.treefmt-nix.flakeModule ];
 
       perSystem =
-        { pkgs, ... }:
+        { config, pkgs, ... }:
         let
           cargoToml = pkgs.lib.importTOML ./Cargo.toml;
         in
@@ -45,13 +45,10 @@
           };
 
           devShells.default = pkgs.mkShell {
+            inputsFrom = [ config.packages.default ];
             packages = with pkgs; [
-              cargo
               clippy
-              openssl
-              pkg-config
               rust-analyzer
-              rustc
               rustfmt
             ];
           };
@@ -60,7 +57,7 @@
             nixfmt.enable = true;
             rustfmt = {
               enable = true;
-              edition = "2021";
+              edition = cargoToml.package.edition;
             };
           };
         };

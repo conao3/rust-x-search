@@ -7,7 +7,6 @@ use anyhow::{anyhow, bail, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use chrono::{SecondsFormat, Utc};
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
-use fs2::FileExt;
 use output::{OutputFormat, Response};
 use rand::Rng;
 use serde::Serialize;
@@ -244,7 +243,7 @@ fn to_value<T: Serialize>(value: &T) -> error::Result<Value> {
     serde_json::to_value(value).map_err(|error| error::other(error.to_string()))
 }
 
-#[tokio::main]
+#[tokio::main(flavor = "current_thread")]
 async fn main() {
     let code = match run().await {
         Ok(()) => 0,
@@ -739,7 +738,7 @@ fn save_xai_oauth_login(
         .open(&lock_path)
         .with_context(|| format!("failed to open {}", lock_path.display()))?;
     lock_file
-        .lock_exclusive()
+        .lock()
         .with_context(|| format!("failed to lock {}", lock_path.display()))?;
 
     let now = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
@@ -830,7 +829,7 @@ async fn refresh_xai_oauth_tokens(auth_file: &Path, client: &reqwest::Client) ->
         .open(&lock_path)
         .with_context(|| format!("failed to open {}", lock_path.display()))?;
     lock_file
-        .lock_exclusive()
+        .lock()
         .with_context(|| format!("failed to lock {}", lock_path.display()))?;
 
     let mut auth_store = read_auth_store(auth_file)?;
