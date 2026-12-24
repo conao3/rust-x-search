@@ -2,18 +2,18 @@ use std::collections::HashSet;
 
 use chrono::NaiveDate;
 use serde_json::{json, Map, Value};
-use url::Url;
+use url::{Host, Url};
 
 use crate::cli::SearchPostsArgs;
 use crate::error::{parameter, Result};
 
 const MAX_HANDLES: usize = 20;
 
-pub fn request_body(args: &SearchPostsArgs) -> Result<Value> {
+pub fn request_body(args: &SearchPostsArgs, model: &str) -> Result<Value> {
     if args.query.trim().is_empty() {
         return Err(parameter("--query must not be empty"));
     }
-    if args.model.trim().is_empty() {
+    if model.trim().is_empty() {
         return Err(parameter("--model must not be empty"));
     }
     if args.api_key_env.trim().is_empty() {
@@ -58,7 +58,7 @@ pub fn request_body(args: &SearchPostsArgs) -> Result<Value> {
     }
 
     Ok(json!({
-        "model": args.model,
+        "model": model,
         "input": [
             { "role": "system", "content": args.system_prompt },
             { "role": "user", "content": args.query }
@@ -110,11 +110,11 @@ pub(crate) fn normalize_handles<'a>(flag: &str, handles: &'a [String]) -> Result
 pub fn responses_url(base: &str) -> Result<Url> {
     let invalid = || {
         parameter(
-            "the API base URL must be an HTTP(S) URL without credentials, a query, or a fragment",
+            "the API base URL must be an https:// URL (or http:// on a loopback host) without credentials, a query, or a fragment",
         )
     };
     let mut url = Url::parse(base).map_err(|_| invalid())?;
-    if !matches!(url.scheme(), "http" | "https")
+    if !(url.scheme() == "https" || url.scheme() == "http" && is_loopback(&url))
         || url.host().is_none()
         || !url.username().is_empty()
         || url.password().is_some()
@@ -128,6 +128,15 @@ pub fn responses_url(base: &str) -> Result<Url> {
         .pop_if_empty()
         .push("responses");
     Ok(url)
+}
+
+pub fn is_loopback(url: &Url) -> bool {
+    match url.host() {
+        Some(Host::Domain(domain)) => domain == "localhost",
+        Some(Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
 }
 
 pub fn has_refusal(raw: &Value) -> bool {
@@ -289,6 +298,33 @@ mod tests {
         );
         assert!(responses_url("http://127.0.0.1/?sensitive=value").is_err());
         assert!(responses_url("http://example:password@127.0.0.1/").is_err());
+    }
+
+    #[test]
+    fn api_url_accepts_plaintext_http_on_loopback_hosts_only() {
+        for accepted in [
+            "https://api.x.ai/v1",
+            "https://gateway.example/v1",
+            "http://127.0.0.1:8080/v1",
+            "http://[::1]:8080/v1",
+            "http://LOCALHOST/v1",
+        ] {
+            assert!(responses_url(accepted).is_ok(), "{accepted}");
+        }
+        for rejected in [
+            "http://api.x.ai/v1",
+            "http://localhost.example/v1",
+            "http://127.0.0.1.example/v1",
+            "http://192.168.0.1/v1",
+            "http://0.0.0.0/v1",
+            "ftp://127.0.0.1/v1",
+        ] {
+            assert_eq!(
+                responses_url(rejected).unwrap_err().exit_code(),
+                252,
+                "{rejected}"
+            );
+        }
     }
 
     #[test]

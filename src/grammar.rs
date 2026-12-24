@@ -7,6 +7,9 @@ use serde_json::Value;
 
 use crate::error::{parameter, Result};
 
+/// Options whose `file://` values are replaced by file contents.
+const PARAMFILE_OPTIONS: [&str; 2] = ["query", "system-prompt"];
+
 pub fn pascal_case(input: &str) -> String {
     input
         .split(['_', '-'])
@@ -51,13 +54,39 @@ fn load_paramfile(
                 "Error parsing parameter: Unable to load paramfile {uri}: {error}"
             ))
         })?;
-        return Ok(content);
+        return Ok(strip_final_newline(content));
     }
-    fs::read_to_string(path).map_err(|error| {
-        parameter(format!(
-            "Error parsing parameter: Unable to load paramfile {uri}: {error}"
-        ))
-    })
+    fs::read_to_string(path)
+        .map(strip_final_newline)
+        .map_err(|error| {
+            parameter(format!(
+                "Error parsing parameter: Unable to load paramfile {uri}: {error}"
+            ))
+        })
+}
+
+fn strip_final_newline(mut content: String) -> String {
+    if content.ends_with('\n') {
+        content.pop();
+        if content.ends_with('\r') {
+            content.pop();
+        }
+    }
+    content
+}
+
+/// Resolves `--paramfile` / `--no-paramfile` before clap runs; the last flag before `--` wins.
+fn paramfiles_enabled(raw: &[OsString]) -> bool {
+    raw.iter()
+        .skip(1)
+        .take_while(|token| *token != "--")
+        .filter_map(|token| match token.to_str() {
+            Some("--paramfile") => Some(true),
+            Some("--no-paramfile") => Some(false),
+            _ => None,
+        })
+        .last()
+        .unwrap_or(true)
 }
 
 fn find_long<'a>(command: &'a Command, root: &'a Command, name: &str) -> Option<&'a Arg> {
@@ -86,7 +115,7 @@ fn into_utf8(token: OsString) -> Result<String> {
         .map_err(|token| parameter(format!("argument is not UTF-8: {token:?}")))
 }
 
-/// Expands `file://` values before `--` and rewrites a trailing `help` on a leaf operation into `--help`.
+/// Expands `file://` values of `PARAMFILE_OPTIONS` before `--` and rewrites a trailing `help` on a leaf operation into `--help`.
 pub fn prepare(root: &Command, raw: Vec<OsString>) -> Result<Vec<OsString>> {
     let stdin = io::stdin();
     let mut handle = stdin.lock();
@@ -101,6 +130,14 @@ pub(crate) fn prepare_with_stdin(
     if raw.is_empty() {
         return Ok(Vec::new());
     }
+
+    let paramfiles = paramfiles_enabled(&raw);
+    let paramfile_path = |name: &str, value: &str| {
+        value
+            .strip_prefix("file://")
+            .filter(|_| paramfiles && PARAMFILE_OPTIONS.contains(&name))
+            .map(str::to_owned)
+    };
 
     let mut out = Vec::with_capacity(raw.len());
     out.push(raw[0].clone());
@@ -127,8 +164,8 @@ pub(crate) fn prepare_with_stdin(
             if find_long(command, root, name).is_none() && !matches!(name, "help" | "version") {
                 saw_unknown = true;
             }
-            if let Some(file_path) = inline_value.strip_prefix("file://") {
-                let content = load_paramfile(inline_value, file_path, stdin, &mut stdin_used)?;
+            if let Some(file_path) = paramfile_path(name, inline_value) {
+                let content = load_paramfile(inline_value, &file_path, stdin, &mut stdin_used)?;
                 out.push(OsString::from(format!("{flag}={content}")));
             } else {
                 out.push(OsString::from(token));
@@ -143,9 +180,9 @@ pub(crate) fn prepare_with_stdin(
                 if range.takes_values() && range.max_values() == 1 {
                     if index + 1 < raw.len() && raw[index + 1] != "--" {
                         let next_token = into_utf8(raw[index + 1].clone())?;
-                        if let Some(file_path) = next_token.strip_prefix("file://") {
+                        if let Some(file_path) = paramfile_path(name, &next_token) {
                             let content =
-                                load_paramfile(&next_token, file_path, stdin, &mut stdin_used)?;
+                                load_paramfile(&next_token, &file_path, stdin, &mut stdin_used)?;
                             out.push(OsString::from(format!("--{name}={content}")));
                             index += 2;
                             continue;
@@ -169,7 +206,6 @@ pub(crate) fn prepare_with_stdin(
                 }
 
                 if range.takes_values() {
-                    let flag_pos = out.len();
                     out.push(OsString::from(&token));
                     let mut taken = 0;
                     while index + 1 < raw.len()
@@ -190,20 +226,7 @@ pub(crate) fn prepare_with_stdin(
                         }
                         index += 1;
                         taken += 1;
-                        if let Some(file_path) = next_token.strip_prefix("file://") {
-                            let content =
-                                load_paramfile(&next_token, file_path, stdin, &mut stdin_used)?;
-                            let next_is_boundary = index + 1 >= raw.len()
-                                || raw[index + 1] == "--"
-                                || raw[index + 1].to_string_lossy().starts_with('-');
-                            if taken == 1 && content.starts_with('-') && next_is_boundary {
-                                out[flag_pos] = OsString::from(format!("--{name}={content}"));
-                            } else {
-                                out.push(OsString::from(content));
-                            }
-                        } else {
-                            out.push(OsString::from(next_token));
-                        }
+                        out.push(OsString::from(next_token));
                     }
                     index += 1;
                     continue;
@@ -227,14 +250,6 @@ pub(crate) fn prepare_with_stdin(
                 saw_unknown = true;
             }
             out.push(OsString::from(token));
-            index += 1;
-            continue;
-        }
-
-        if let Some(file_path) = token.strip_prefix("file://") {
-            let content = load_paramfile(&token, file_path, stdin, &mut stdin_used)?;
-            saw_unknown = true;
-            out.push(OsString::from(content));
             index += 1;
             continue;
         }
@@ -398,6 +413,73 @@ mod tests {
                 OsString::from("help"),
             ]
         );
+    }
+
+    #[test]
+    fn expands_paramfiles_only_for_text_options_and_honors_the_last_toggle() {
+        let root = root_command();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("value.txt");
+        fs::write(&file, "from file\n").unwrap();
+        let uri = format!("file://{}", file.display());
+        let run_prepare = |tokens: &[&str]| -> Vec<String> {
+            let argv = ["x-search", "post", "search-posts"]
+                .iter()
+                .chain(tokens)
+                .map(OsString::from)
+                .collect();
+            prepare_with_stdin(&root, argv, &mut Cursor::new(""))
+                .unwrap()
+                .into_iter()
+                .skip(3)
+                .map(|token| token.into_string().unwrap())
+                .collect()
+        };
+
+        for option in ["--query", "--system-prompt"] {
+            let expanded = format!("{option}=from file");
+            let inline = format!("{option}={uri}");
+            assert_eq!(run_prepare(&[option, &uri]), [expanded.as_str()]);
+            assert_eq!(run_prepare(&[&inline]), [expanded.as_str()]);
+            assert_eq!(
+                run_prepare(&["--no-paramfile", option, &uri]),
+                ["--no-paramfile", option, uri.as_str()]
+            );
+            assert_eq!(
+                run_prepare(&[&inline, "--no-paramfile"]),
+                [inline.as_str(), "--no-paramfile"]
+            );
+            assert_eq!(
+                run_prepare(&["--no-paramfile", &inline, "--paramfile"]),
+                ["--no-paramfile", expanded.as_str(), "--paramfile"]
+            );
+        }
+
+        let inline_model = format!("--model={uri}");
+        let inline_bogus = format!("--bogus={uri}");
+        for literal in [
+            &["--model", uri.as_str()][..],
+            &[inline_model.as_str()][..],
+            &["--allowed-handles", uri.as_str(), uri.as_str()][..],
+            &[inline_bogus.as_str()][..],
+            &[uri.as_str()][..],
+        ] {
+            assert_eq!(run_prepare(literal), literal);
+        }
+    }
+
+    #[test]
+    fn strips_exactly_one_final_newline() {
+        for (raw, expected) in [
+            ("a", "a"),
+            ("a\n", "a"),
+            ("a\r\n", "a"),
+            ("a\n\n", "a\n"),
+            ("a\r", "a\r"),
+            ("\n", ""),
+        ] {
+            assert_eq!(strip_final_newline(raw.to_string()), expected, "{raw:?}");
+        }
     }
 
     #[test]

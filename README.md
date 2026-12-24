@@ -10,7 +10,7 @@
 
 Querying live X posts from shell scripts or terminal workflows usually means switching to a browser or writing boilerplate around the xAI Responses API, PKCE loopback OAuth, token refresh, and citation extraction. `x-search` handles xAI OAuth login, token refresh, and `x_search` requests in a single standalone binary and returns structured answers with post URLs.
 
-Run it in one command with Nix (using `XAI_API_KEY` when set, or stored xAI OAuth credentials from `~/.config/x-search/auth.json`):
+Run it in one command with Nix (using `XAI_API_KEY` when it is not blank, or stored xAI OAuth credentials from `~/.config/x-search/auth.json`):
 
 ```sh
 nix run github:conao3/rust-x-search -- post search-posts \
@@ -71,9 +71,9 @@ When installing with `cargo`, ensure `~/.cargo/bin` is on your `PATH`.
 
 Commands follow the AWS CLI grammar: `x-search [global options] <command> <subcommand> [--parameter value ...]`.
 
-- Every parameter is named (`--kebab-case`) with no positional arguments. Lists are space-separated (`--allowed-handles xai grok`). Boolean flags come in pairs (`--image-understanding` / `--no-image-understanding`, `--dry-run` / `--no-dry-run`, `--open-browser` / `--no-open-browser`, `--force` / `--no-force`, `--include-response` / `--no-include-response`) where the last flag wins.
-- Any parameter value starting with `file://` (before `--`) loads its content from that file. `file:///dev/stdin` reads from inherited standard input once per command, so piped input over SSH works without reopening `/dev/stdin`.
-- Global options: `--output json|text|table` (default `json`), `--debug`, `--version`.
+- Every parameter is named (`--kebab-case`) with no positional arguments. Lists are space-separated (`--allowed-handles xai grok`). Boolean flags come in pairs (`--image-understanding` / `--no-image-understanding`, `--dry-run` / `--no-dry-run`, `--open-browser` / `--no-open-browser`, `--force` / `--no-force`, `--include-response` / `--no-include-response`, `--paramfile` / `--no-paramfile`) where the last flag wins.
+- `--query` and `--system-prompt` values starting with `file://` (before `--`) load their content from that file, without one final newline (`\n` or `\r\n`). Other parameters take `file://` values literally. Pass `--no-paramfile` whenever the query comes from untrusted input, so that a `file://` value is sent as text instead of the contents of a local file. `file:///dev/stdin` reads from inherited standard input once per command, so piped input over SSH works without reopening `/dev/stdin`.
+- Global options: `--output json|text|table` (default `json`), `--debug`, `--no-paramfile`, `--version`.
 - `help` works at every level: `x-search help`, `x-search post help`, `x-search post search-posts help`.
 - Output keys use `PascalCase`.
 - Exit codes:
@@ -113,7 +113,15 @@ Check stored credential status without printing tokens:
 x-search auth get-oauth-status
 ```
 
-It prints `AuthFile`, `OauthConfigured`, and `AccessTokenExpiring`.
+It prints `AuthFile`, `OauthConfigured`, `AccessTokenExpiring`, and `AccessTokenExpiresAt` (an RFC 3339 time, or `null` when the expiry is unknown).
+
+Delete the stored credentials from this machine:
+
+```sh
+x-search auth delete-oauth-credentials
+```
+
+It prints `{"AuthFile": "...", "Result": "Deleted" | "NotFound"}` and works on a corrupt `auth.json` too. It does not revoke the tokens at xAI.
 
 OAuth state is stored at `~/.config/x-search/auth.json` by default. Resolution order:
 
@@ -124,7 +132,7 @@ OAuth state is stored at `~/.config/x-search/auth.json` by default. Resolution o
 
 ## Usage
 
-Search with automatic credential selection (`XAI_API_KEY` first, then stored OAuth):
+Search with automatic credential selection (`XAI_API_KEY` first, then stored OAuth when the variable is unset or blank):
 
 ```sh
 x-search post search-posts --query "What are people saying about Hermes Agent on X? Cite specific X posts."
@@ -148,7 +156,9 @@ x-search post search-posts --image-understanding --video-understanding --query "
 x-search post search-posts --model grok-4.3 --base-url https://api.x.ai/v1 --include-response --query "xAI announcements"
 ```
 
-`--base-url` overrides `XAI_BASE_URL`, which in turn overrides the default `https://api.x.ai/v1`. The base URL must be an `http` or `https` URL without credentials, a query string, or a fragment.
+`--base-url` overrides `XAI_BASE_URL`, which in turn overrides the default `https://api.x.ai/v1`. The base URL must be an `https` URL without credentials, a query string, or a fragment; `http` is accepted only for loopback hosts (`localhost`, `127.0.0.0/8`, `::1`), which are contacted without a proxy. OAuth tokens are sent only to `https` on `x.ai` or `*.x.ai`, or to a loopback host; use an API key with any other endpoint.
+
+`--model` overrides `X_SEARCH_MODEL`, which in turn overrides the default `grok-4.3`. Blank environment values count as unset.
 
 Dates use `YYYY-MM-DD`. `--from-date` is inclusive and `--to-date` is exclusive (midnight UTC); set `--to-date` to the following day to search a single day. Pass up to 20 distinct handles in either `--allowed-handles` or `--excluded-handles` (not both). Handles accept ASCII letters, digits, and underscores with an optional leading `@`, and deduplicate case-insensitively. Use `--query=VALUE` or `file://` if a literal value starts with a hyphen.
 
@@ -163,7 +173,7 @@ x-search post search-posts --dry-run --allowed-handles @sample_news \
 
 Standard output is `{"Text": "...", "Citations": ["https://x.com/..."]}`. `--include-response` adds the full API payload (with echoed credentials replaced by `[REDACTED]` and keys converted to `PascalCase`) under `Response`. `--output text` prints the answer, a `Citations:` list, and (when `--include-response` is passed) a `Response:` JSON block; pipe `--output json` into `jq -r .Text` when you want only the answer text.
 
-`x-search` sends a single Responses API request without automatic retries or redirect following. Adjust the 120-second HTTP timeout with `--timeout-seconds <1..86400>`. Upstream failures report the HTTP status without echoing server error bodies, and `--debug` logs request progress to stderr without printing URLs, payloads, or credentials.
+`x-search` sends a single Responses API request without redirect following or automatic retries. The one exception is a `401` response to an OAuth request, which refreshes the token and resends the request once. Adjust the 120-second HTTP timeout with `--timeout-seconds <1..86400>`. Upstream failures report the HTTP status without echoing server error bodies, and `--debug` logs request progress to stderr without printing URLs, payloads, or credentials.
 
 ## OAuth behavior
 
@@ -176,7 +186,11 @@ During `x-search auth start-oauth-login`, the CLI:
 - ignores stray local requests with mismatched paths or `state` values while waiting for the callback
 - exchanges the authorization code for access and refresh tokens and writes `auth.json` atomically (`0o700` directory and `0o600` file permissions on Unix)
 
-During `--auth oauth` or `--auth auto` fallback, the CLI refreshes the token under an exclusive lock whenever the JWT `exp` claim is within 120 seconds and validates the token endpoint host before sending the refresh token.
+During `--auth oauth` or `--auth auto` fallback, the CLI refreshes the token under an exclusive lock whenever the access token expires within 120 seconds and validates the token endpoint host before sending the refresh token. The expiry comes from the JWT `exp` claim, or from the `last_refresh` time plus `expires_in` in `auth.json` for tokens without one. A token with an unknown expiry is used until xAI answers `401`.
+
+`auth.json` holds the access and refresh tokens and never the ID token, which carries profile claims.
+
+The login uses a fixed public OAuth client ID (no client secret) and requests the `openid profile email offline_access grok-cli:access api:access` scopes. Whether an account can use this login is decided by xAI; use `XAI_API_KEY` when it is unavailable.
 
 ## Development
 

@@ -258,6 +258,10 @@ fn rejects_bad_input_before_looking_for_credentials() {
             "API base URL",
         ),
         (
+            &["--dry-run", "--base-url", "http://api.x.ai/v1"],
+            "loopback host",
+        ),
+        (
             &["--dry-run", "--base-url", "not-a-valid-url"],
             "API base URL",
         ),
@@ -355,6 +359,7 @@ fn supports_paramfiles_piped_stdin_double_dash_and_help_levels() {
         &["post", "search-posts", "help"][..],
         &["auth", "start-oauth-login", "help"][..],
         &["auth", "get-oauth-status", "help"][..],
+        &["auth", "delete-oauth-credentials", "help"][..],
     ] {
         let out = bin_command().args(help_args).output().unwrap();
         assert_eq!(out.status.code(), Some(0), "{help_args:?}");
@@ -369,6 +374,48 @@ fn supports_paramfiles_piped_stdin_double_dash_and_help_levels() {
     ] {
         let out = bin_command().args(bad_help).output().unwrap();
         assert_eq!(out.status.code(), Some(252), "{bad_help:?}");
+    }
+}
+
+#[test]
+fn no_paramfile_sends_file_uris_literally() {
+    let uri = "file:///nonexistent/paramfile.txt";
+    let preview = successful_json(&run(&["--query", uri, "--no-paramfile", "--dry-run"]));
+    assert_eq!(preview["input"][1]["content"], uri);
+
+    let global = bin_command()
+        .args(["--no-paramfile", "post", "search-posts", "--dry-run"])
+        .arg(format!("--system-prompt={uri}"))
+        .args(["--query", QUERY])
+        .output()
+        .unwrap();
+    assert_eq!(successful_json(&global)["input"][0]["content"], uri);
+
+    let reenabled = run(&["--no-paramfile", "--query", uri, "--paramfile", "--dry-run"]);
+    assert_eq!(reenabled.status.code(), Some(252));
+
+    let model = successful_json(&run(&["--query", QUERY, "--model", uri, "--dry-run"]));
+    assert_eq!(model["model"], uri);
+}
+
+#[test]
+fn selects_the_model_from_the_flag_then_the_environment_then_the_default() {
+    for (environment, flag, expected) in [
+        (None, None, "grok-4.3"),
+        (Some("  "), None, "grok-4.3"),
+        (Some(" env-model "), None, "env-model"),
+        (Some("env-model"), Some("flag-model"), "flag-model"),
+    ] {
+        let mut command = cli();
+        command.args(["--query", QUERY, "--dry-run"]);
+        if let Some(value) = environment {
+            command.env("X_SEARCH_MODEL", value);
+        }
+        if let Some(value) = flag {
+            command.args(["--model", value]);
+        }
+        let preview = successful_json(&command.output().unwrap());
+        assert_eq!(preview["model"], expected);
     }
 }
 
@@ -497,6 +544,17 @@ fn retains_http_status_without_exposing_the_error_body() {
     assert!(!stderr.contains(API_KEY), "{stderr}");
     assert!(!stderr.contains(QUERY), "{stderr}");
     assert!(!stderr.contains("127.0.0.1"), "{stderr}");
+
+    let mock = Mock::new(
+        "429 Too Many Requests",
+        r#"{"error":{"code":"fixture-code","message":"fixture-message"}}"#,
+        Duration::ZERO,
+    );
+    let (output, _) = mock.run(&["--debug"]);
+    assert_eq!(output.status.code(), Some(254));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("429 Too Many Requests"), "{stderr}");
+    assert!(!stderr.contains("fixture-"), "{stderr}");
 }
 
 #[test]

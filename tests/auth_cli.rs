@@ -328,6 +328,7 @@ fn run_login_flow_against_mock(
         let token_body = json!({
             "access_token": access_copy,
             "refresh_token": refresh_copy,
+            "id_token": "synthetic-id-token",
             "token_type": "Bearer",
             "expires_in": 3600,
         })
@@ -435,6 +436,7 @@ fn start_oauth_login_completes_loopback_flow_and_handles_already_logged_in_and_f
     let saved: Value = serde_json::from_str(&fs::read_to_string(&auth_path).unwrap()).unwrap();
     assert_eq!(saved["tokens"]["access_token"], first_jwt);
     assert_eq!(saved["tokens"]["refresh_token"], "first-refresh-token");
+    assert_eq!(saved["tokens"].get("id_token"), None);
 
     let skip_out = x_search()
         .args([
@@ -681,4 +683,334 @@ fn oauth_rejects_307_redirects_and_preserves_html_502_status() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("502 Bad Gateway"), "{stderr}");
     assert!(!stderr.contains("parse"), "{stderr}");
+}
+
+type Recorded = (String, String, Vec<u8>);
+
+/// Answers one connection per reply in order and records the requests.
+fn serve(
+    listener: TcpListener,
+    replies: Vec<(&'static str, String)>,
+) -> thread::JoinHandle<Vec<Recorded>> {
+    thread::spawn(move || {
+        let mut requests = Vec::new();
+        for (status, body) in replies {
+            let mut stream = accept_within(&listener, Duration::from_secs(10));
+            requests.push(read_http_request(&mut stream));
+            write_http_reply(&mut stream, status, "application/json", "", &body);
+        }
+        listener.set_nonblocking(true).unwrap();
+        thread::sleep(Duration::from_millis(200));
+        assert!(listener.accept().is_err(), "unexpected extra request");
+        requests
+    })
+}
+
+fn assert_bearer(request: &Recorded, token: &str) {
+    assert!(
+        request
+            .1
+            .to_ascii_lowercase()
+            .contains(&format!("authorization: bearer {token}\r\n")),
+        "{}",
+        request.1
+    );
+}
+
+fn read_store(dir: &Path) -> Value {
+    serde_json::from_str(&fs::read_to_string(dir.join("auth.json")).unwrap()).unwrap()
+}
+
+fn write_store(dir: &Path, store: &Value) {
+    fs::create_dir_all(dir).unwrap();
+    fs::write(dir.join("auth.json"), store.to_string()).unwrap();
+}
+
+struct OauthFixture {
+    temp: tempfile::TempDir,
+    token_listener: TcpListener,
+    api_listener: TcpListener,
+}
+
+impl OauthFixture {
+    fn new() -> Self {
+        Self {
+            temp: tempfile::tempdir().unwrap(),
+            token_listener: TcpListener::bind(("127.0.0.1", 0)).unwrap(),
+            api_listener: TcpListener::bind(("127.0.0.1", 0)).unwrap(),
+        }
+    }
+
+    fn write_opaque_store(&self, last_refresh: &str) {
+        let token_addr = self.token_listener.local_addr().unwrap();
+        write_store(
+            self.temp.path(),
+            &json!({
+                "version": 1,
+                "last_refresh": last_refresh,
+                "discovery": {"token_endpoint": format!("http://{token_addr}/oauth2/token")},
+                "tokens": {
+                    "access_token": "opaque-old-access",
+                    "refresh_token": "opaque-old-refresh",
+                    "id_token": "synthetic-id-token",
+                    "expires_in": 3600,
+                }
+            }),
+        );
+    }
+
+    fn command(&self, auth: &str) -> Command {
+        let token_addr = self.token_listener.local_addr().unwrap();
+        let api_addr = self.api_listener.local_addr().unwrap();
+        let mut command = x_search();
+        command
+            .env(
+                "X_SEARCH_TEST_OAUTH_DISCOVERY_URL",
+                format!("http://{token_addr}/.well-known/openid-configuration"),
+            )
+            .env("XAI_BASE_URL", format!("http://{api_addr}/v1"))
+            .args(["post", "search-posts", "--query", "Fixture", "--auth", auth])
+            .arg("--config-dir")
+            .arg(self.temp.path());
+        command
+    }
+}
+
+fn refreshed_tokens() -> String {
+    json!({
+        "access_token": "opaque-new-access",
+        "refresh_token": "opaque-new-refresh",
+        "id_token": "another-synthetic-id-token",
+        "expires_in": 3600,
+    })
+    .to_string()
+}
+
+const FUTURE: &str = "2999-01-01T00:00:00Z";
+const PAST: &str = "2020-01-01T00:00:00Z";
+
+#[test]
+fn refreshes_opaque_tokens_past_their_recorded_lifetime_and_drops_id_tokens() {
+    let fixture = OauthFixture::new();
+    fixture.write_opaque_store(PAST);
+    let mut command = fixture.command("oauth");
+    let token_server = serve(fixture.token_listener, vec![("200 OK", refreshed_tokens())]);
+    let api_server = serve(
+        fixture.api_listener,
+        vec![("200 OK", r#"{"output_text":"Answer"}"#.to_string())],
+    );
+    assert_eq!(
+        successful_json(&command.output().unwrap())["Text"],
+        "Answer"
+    );
+    token_server.join().unwrap();
+    assert_bearer(&api_server.join().unwrap()[0], "opaque-new-access");
+    let store = read_store(fixture.temp.path());
+    assert_eq!(store["tokens"]["refresh_token"], "opaque-new-refresh");
+    assert_eq!(store["tokens"].get("id_token"), None);
+}
+
+#[test]
+fn oauth_401_refreshes_and_resends_exactly_once() {
+    let echo = json!({"output_text": "Echo opaque-old-access opaque-new-access"}).to_string();
+    for (second_reply, expected_code) in [
+        (("200 OK", echo), 0),
+        (("401 Unauthorized", "{}".to_string()), 254),
+    ] {
+        let fixture = OauthFixture::new();
+        fixture.write_opaque_store(FUTURE);
+        let mut command = fixture.command("oauth");
+        let token_server = serve(fixture.token_listener, vec![("200 OK", refreshed_tokens())]);
+        let api_server = serve(
+            fixture.api_listener,
+            vec![("401 Unauthorized", "{}".to_string()), second_reply],
+        );
+        let output = command.output().unwrap();
+        token_server.join().unwrap();
+        let requests = api_server.join().unwrap();
+        assert_bearer(&requests[0], "opaque-old-access");
+        assert_bearer(&requests[1], "opaque-new-access");
+        assert_eq!(requests[0].2, requests[1].2);
+        assert_eq!(output.status.code(), Some(expected_code));
+        if expected_code == 0 {
+            assert_eq!(
+                successful_json(&output)["Text"],
+                "Echo [REDACTED] [REDACTED]"
+            );
+        } else {
+            assert!(String::from_utf8_lossy(&output.stderr).contains("401 Unauthorized"));
+        }
+    }
+}
+
+#[test]
+fn oauth_401_stops_when_the_refresh_is_rejected() {
+    let fixture = OauthFixture::new();
+    fixture.write_opaque_store(FUTURE);
+    let mut command = fixture.command("oauth");
+    let token_server = serve(
+        fixture.token_listener,
+        vec![("400 Bad Request", "{}".to_string())],
+    );
+    let api_server = serve(
+        fixture.api_listener,
+        vec![("401 Unauthorized", "{}".to_string())],
+    );
+    let output = command.output().unwrap();
+    token_server.join().unwrap();
+    api_server.join().unwrap();
+    assert_eq!(output.status.code(), Some(254));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("start-oauth-login"));
+}
+
+#[test]
+fn api_key_401_and_oauth_5xx_are_never_resent() {
+    for (auth, status) in [
+        ("api-key", "401 Unauthorized"),
+        ("auto", "401 Unauthorized"),
+        ("oauth", "503 Service Unavailable"),
+    ] {
+        let fixture = OauthFixture::new();
+        fixture.write_opaque_store(FUTURE);
+        let mut command = fixture.command(auth);
+        command.env("XAI_API_KEY", "synthetic-key");
+        let token_server = serve(fixture.token_listener, vec![]);
+        let api_server = serve(fixture.api_listener, vec![(status, "{}".to_string())]);
+        let output = command.output().unwrap();
+        token_server.join().unwrap();
+        api_server.join().unwrap();
+        assert_eq!(output.status.code(), Some(254), "{auth}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains(status));
+    }
+}
+
+#[test]
+fn a_blank_api_key_falls_back_to_oauth_only_in_auto_mode() {
+    for blank in ["", " \t\n"] {
+        let fixture = OauthFixture::new();
+        fixture.write_opaque_store(FUTURE);
+        let mut explicit = fixture.command("api-key");
+        let output = explicit.env("XAI_API_KEY", blank).output().unwrap();
+        assert_eq!(output.status.code(), Some(255));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("XAI_API_KEY is empty"));
+
+        let mut auto = fixture.command("auto");
+        let api_server = serve(
+            fixture.api_listener,
+            vec![("200 OK", r#"{"output_text":"Answer"}"#.to_string())],
+        );
+        successful_json(&auto.env("XAI_API_KEY", blank).output().unwrap());
+        assert_bearer(&api_server.join().unwrap()[0], "opaque-old-access");
+    }
+}
+
+#[test]
+fn oauth_rejects_foreign_api_hosts_before_reading_or_refreshing_credentials() {
+    let fixture = OauthFixture::new();
+    fixture.write_opaque_store(PAST);
+    let commands: Vec<Command> = ["oauth", "auto"]
+        .into_iter()
+        .map(|auth| {
+            let mut command = fixture.command(auth);
+            command.args(["--base-url", "https://gateway.invalid/v1"]);
+            command
+        })
+        .collect();
+    let token_server = serve(fixture.token_listener, vec![]);
+    for mut command in commands {
+        let output = command.output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(252), "{stderr}");
+        assert!(stderr.contains("*.x.ai"), "{stderr}");
+    }
+    token_server.join().unwrap();
+    let store = read_store(fixture.temp.path());
+    assert_eq!(store["tokens"]["access_token"], "opaque-old-access");
+}
+
+#[test]
+fn loopback_requests_bypass_http_proxies() {
+    let fixture = OauthFixture::new();
+    fixture.write_opaque_store(FUTURE);
+    let proxy_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let proxy_url = format!("http://{}", proxy_listener.local_addr().unwrap());
+    let mut command = fixture.command("oauth");
+    command
+        .env("http_proxy", &proxy_url)
+        .env("ALL_PROXY", &proxy_url);
+    let proxy = serve(proxy_listener, vec![]);
+    let api_server = serve(
+        fixture.api_listener,
+        vec![("200 OK", r#"{"output_text":"Answer"}"#.to_string())],
+    );
+    successful_json(&command.output().unwrap());
+    api_server.join().unwrap();
+    proxy.join().unwrap();
+}
+
+#[test]
+fn get_oauth_status_reports_the_expiry_time_or_null() {
+    let temp = tempfile::tempdir().unwrap();
+    let status = || {
+        successful_json(
+            &x_search()
+                .args(["auth", "get-oauth-status", "--config-dir"])
+                .arg(temp.path())
+                .output()
+                .unwrap(),
+        )
+    };
+    assert_eq!(status()["AccessTokenExpiresAt"], Value::Null);
+
+    write_auth_fixture(temp.path(), "opaque", Some("refresh"), None);
+    assert_eq!(status()["AccessTokenExpiresAt"], Value::Null);
+    assert_eq!(status()["AccessTokenExpiring"], false);
+
+    let mut store = read_store(temp.path());
+    store["last_refresh"] = json!(PAST);
+    store["tokens"]["expires_in"] = json!(3600);
+    write_store(temp.path(), &store);
+    assert_eq!(status()["AccessTokenExpiresAt"], "2020-01-01T01:00:00Z");
+    assert_eq!(status()["AccessTokenExpiring"], true);
+}
+
+#[test]
+fn delete_oauth_credentials_removes_the_store_and_is_idempotent() {
+    let temp = tempfile::tempdir().unwrap();
+    let config_dir = temp.path().join("store");
+    let delete = || {
+        x_search()
+            .args(["auth", "delete-oauth-credentials", "--config-dir"])
+            .arg(&config_dir)
+            .output()
+            .unwrap()
+    };
+
+    let missing = successful_json(&delete());
+    assert_eq!(missing["Result"], "NotFound");
+    assert!(!config_dir.exists());
+
+    for content in [r#"{"version":1}"#, "{corrupt"] {
+        fs::create_dir_all(&config_dir).unwrap();
+        fs::write(config_dir.join("auth.json"), content).unwrap();
+        let deleted = successful_json(&delete());
+        assert_eq!(deleted["Result"], "Deleted");
+        assert_eq!(
+            deleted["AuthFile"],
+            config_dir.join("auth.json").display().to_string()
+        );
+        assert!(!config_dir.join("auth.json").exists());
+    }
+    assert_eq!(successful_json(&delete())["Result"], "NotFound");
+
+    #[cfg(unix)]
+    {
+        let target = temp.path().join("target.json");
+        fs::write(&target, "{}").unwrap();
+        std::os::unix::fs::symlink(&target, config_dir.join("auth.json")).unwrap();
+        let output = delete();
+        assert_eq!(output.status.code(), Some(255));
+        assert!(target.exists());
+        assert!(config_dir.join("auth.json").exists());
+    }
 }

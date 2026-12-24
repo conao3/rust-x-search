@@ -10,9 +10,12 @@ use std::time::Duration;
 
 use anyhow::Result;
 use clap::{CommandFactory, Parser};
-use cli::{AuthCommand, Cli, Command, PostCommand, SearchPostsArgs, DEFAULT_BASE_URL};
-use error::{classify, service};
+use cli::{
+    AuthCommand, Cli, Command, PostCommand, SearchPostsArgs, DEFAULT_BASE_URL, DEFAULT_MODEL,
+};
+use error::{classify, parameter, service};
 use output::{OutputFormat, Response};
+use reqwest::StatusCode;
 use serde::Serialize;
 use serde_json::Value;
 use url::Url;
@@ -57,7 +60,7 @@ async fn run() -> error::Result<()> {
 
     let (name, response) = match cli.command {
         Command::Post(PostCommand::SearchPosts(args)) => {
-            let body = search::request_body(&args)?;
+            let body = search::request_body(&args, &selected_model(&args))?;
             let url = search::responses_url(&selected_base_url(&args))?;
             if args.dry_run {
                 return write_output(&output::render(
@@ -68,6 +71,11 @@ async fn run() -> error::Result<()> {
                     },
                     OutputFormat::Json,
                 )?);
+            }
+            if auth::uses_oauth(&args) && !auth::is_xai_https(&url) && !search::is_loopback(&url) {
+                return Err(parameter(
+                    "OAuth credentials are sent only to https:// on x.ai or *.x.ai (or a loopback host); use --auth api-key for other API base URLs",
+                ));
             }
             let output = search_posts(&args, url, body, cli.debug)
                 .await
@@ -101,6 +109,16 @@ async fn run() -> error::Result<()> {
                 },
             )
         }
+        Command::Auth(AuthCommand::DeleteOauthCredentials(args)) => {
+            let output = auth::delete_oauth_credentials(&args.config).map_err(classify)?;
+            (
+                "delete-oauth-credentials",
+                Response {
+                    value: to_value(&output)?,
+                    text: None,
+                },
+            )
+        }
     };
     write_output(&output::render(
         &grammar::pascal_case(name),
@@ -124,36 +142,36 @@ async fn search_posts(
     debug: bool,
 ) -> Result<SearchPostsOutput> {
     let timeout = Duration::from_secs(args.timeout_seconds);
-    let bearer_token = auth::resolve_runtime_credentials(args, timeout).await?;
-    let client = reqwest::Client::builder()
+    let mut bearer_tokens = vec![auth::resolve_runtime_credentials(args, timeout).await?];
+    let mut builder = reqwest::Client::builder()
         .timeout(timeout)
         // A POST that reached the service might already have incurred charges.
         .retry(reqwest::retry::never())
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?;
-
-    if debug {
-        eprintln!("debug: sending Responses API request");
+        .redirect(reqwest::redirect::Policy::none());
+    if search::is_loopback(&url) {
+        // A proxy would carry plaintext loopback requests off this machine.
+        builder = builder.no_proxy();
     }
+    let client = builder.build()?;
 
-    let response = client
-        .post(url)
-        .bearer_auth(&bearer_token)
-        .json(&body)
-        .send()
-        .await
-        .map_err(|error| search_request_error("send request", error))?;
+    let mut response = send_request(&client, &url, &bearer_tokens[0], &body, debug).await?;
+    if response.status() == StatusCode::UNAUTHORIZED && auth::uses_oauth(args) {
+        // An unauthorized request was not processed, so one resend cannot double-charge.
+        if debug {
+            eprintln!("debug: refreshing OAuth credentials to resend the request once");
+        }
+        let renewed = auth::renew_rejected_credentials(args, timeout, &bearer_tokens[0]).await?;
+        response = send_request(&client, &url, &renewed, &body, debug).await?;
+        bearer_tokens.push(renewed);
+    }
 
     let status = response.status();
-    if debug {
-        eprintln!("debug: Responses API returned {status}");
-    }
     if !status.is_success() {
         // Do not print server-supplied error bodies or headers; they can echo credentials.
         service_bail!("xAI API returned {status}");
     }
 
-    let value: Value = response
+    let mut value: Value = response
         .json()
         .await
         .map_err(|error| search_request_error("decode response as JSON", error))?;
@@ -169,7 +187,9 @@ async fn search_posts(
         service_bail!("xAI API reported a failed response");
     }
 
-    let value = search::redact_credentials(value, &bearer_token);
+    for bearer_token in &bearer_tokens {
+        value = search::redact_credentials(value, bearer_token);
+    }
     let (text, citations) = search::extract_response(&value);
     if text.trim().is_empty() && !args.include_response {
         if search::has_refusal(&value) {
@@ -190,6 +210,29 @@ async fn search_posts(
     })
 }
 
+async fn send_request(
+    client: &reqwest::Client,
+    url: &Url,
+    bearer_token: &str,
+    body: &Value,
+    debug: bool,
+) -> Result<reqwest::Response> {
+    if debug {
+        eprintln!("debug: sending Responses API request");
+    }
+    let response = client
+        .post(url.clone())
+        .bearer_auth(bearer_token)
+        .json(body)
+        .send()
+        .await
+        .map_err(|error| search_request_error("send request", error))?;
+    if debug {
+        eprintln!("debug: Responses API returned {}", response.status());
+    }
+    Ok(response)
+}
+
 fn search_request_error(action: &str, error: reqwest::Error) -> anyhow::Error {
     if error.is_timeout() {
         service("xAI request timed out; adjust --timeout-seconds if needed")
@@ -199,6 +242,18 @@ fn search_request_error(action: &str, error: reqwest::Error) -> anyhow::Error {
             error.without_url()
         ))
     }
+}
+
+fn selected_model(args: &SearchPostsArgs) -> String {
+    args.model
+        .clone()
+        .or_else(|| {
+            std::env::var("X_SEARCH_MODEL")
+                .ok()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+        })
+        .unwrap_or_else(|| DEFAULT_MODEL.to_string())
 }
 
 fn selected_base_url(args: &SearchPostsArgs) -> String {

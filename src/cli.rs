@@ -22,6 +22,22 @@ pub struct Cli {
     /// Print debug logs to stderr
     #[arg(long, global = true, help_heading = "Global Options")]
     pub debug: bool,
+    /// Load file:// values of --query and --system-prompt from files (on by default)
+    #[arg(
+        long,
+        global = true,
+        help_heading = "Global Options",
+        overrides_with = "no_paramfile"
+    )]
+    pub paramfile: bool,
+    /// Pass file:// values through literally
+    #[arg(
+        long,
+        global = true,
+        help_heading = "Global Options",
+        overrides_with = "paramfile"
+    )]
+    pub no_paramfile: bool,
     #[command(subcommand)]
     pub command: Command,
 }
@@ -51,6 +67,9 @@ pub enum AuthCommand {
     /// Show whether xAI OAuth credentials are stored, without printing tokens
     #[command(name = "get-oauth-status")]
     GetOauthStatus(GetOauthStatusArgs),
+    /// Delete the stored xAI OAuth credentials (auth.json) from this machine
+    #[command(name = "delete-oauth-credentials")]
+    DeleteOauthCredentials(DeleteOauthCredentialsArgs),
 }
 
 #[derive(Args, Clone, Debug, Default)]
@@ -72,13 +91,13 @@ pub struct SearchPostsArgs {
     /// Query or question to answer using X Search
     #[arg(long)]
     pub query: String,
-    /// xAI model to call
-    #[arg(long, default_value = DEFAULT_MODEL)]
-    pub model: String,
-    /// xAI API base URL (defaults to XAI_BASE_URL or https://api.x.ai/v1)
+    /// xAI model to call (defaults to X_SEARCH_MODEL or grok-4.3)
+    #[arg(long)]
+    pub model: Option<String>,
+    /// xAI API base URL (defaults to XAI_BASE_URL or https://api.x.ai/v1). http:// is accepted for loopback hosts only
     #[arg(long)]
     pub base_url: Option<String>,
-    /// Authentication source. auto uses the API key environment variable first, then xAI OAuth
+    /// Authentication source. auto uses the API key environment variable when it is not blank, then xAI OAuth
     #[arg(long, value_enum, default_value_t = AuthMode::Auto)]
     pub auth: AuthMode,
     /// Environment variable that contains the xAI API key
@@ -153,6 +172,12 @@ pub struct StartOauthLoginArgs {
 
 #[derive(Args, Clone, Debug)]
 pub struct GetOauthStatusArgs {
+    #[command(flatten)]
+    pub config: ConfigArgs,
+}
+
+#[derive(Args, Clone, Debug)]
+pub struct DeleteOauthCredentialsArgs {
     #[command(flatten)]
     pub config: ConfigArgs,
 }
