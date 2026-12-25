@@ -48,6 +48,7 @@
             inputsFrom = [ config.packages.default ];
             packages = with pkgs; [
               clippy
+              gh-actions-lock
               rust-analyzer
               rustfmt
             ];

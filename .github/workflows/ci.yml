@@ -28,6 +28,10 @@ jobs:
       - uses: cachix/install-nix-action@v32.1.1
       - name: Check Nix and Rust formatting
         run: nix fmt -- --ci
+      - name: Verify the workflow lockfile
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: nix develop --command gh-actions-lock --verify
       - name: Run check suite
         run: nix develop --command make check
       - name: Build Nix package

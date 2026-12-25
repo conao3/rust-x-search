@@ -811,6 +811,39 @@ fn refreshes_opaque_tokens_past_their_recorded_lifetime_and_drops_id_tokens() {
 }
 
 #[test]
+fn a_refresh_without_expires_in_leaves_the_expiry_unknown() {
+    let fixture = OauthFixture::new();
+    fixture.write_opaque_store(PAST);
+    let mut command = fixture.command("oauth");
+    let token_server = serve(
+        fixture.token_listener,
+        vec![(
+            "200 OK",
+            json!({"access_token": "opaque-new-access"}).to_string(),
+        )],
+    );
+    let api_server = serve(
+        fixture.api_listener,
+        vec![("200 OK", r#"{"output_text":"Answer"}"#.to_string())],
+    );
+    successful_json(&command.output().unwrap());
+    token_server.join().unwrap();
+    assert_bearer(&api_server.join().unwrap()[0], "opaque-new-access");
+
+    let store = read_store(fixture.temp.path());
+    assert_eq!(store["tokens"].get("expires_in"), None);
+    let status = successful_json(
+        &x_search()
+            .args(["auth", "get-oauth-status", "--config-dir"])
+            .arg(fixture.temp.path())
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(status["AccessTokenExpiresAt"], Value::Null);
+    assert_eq!(status["AccessTokenExpiring"], false);
+}
+
+#[test]
 fn oauth_401_refreshes_and_resends_exactly_once() {
     let echo = json!({"output_text": "Echo opaque-old-access opaque-new-access"}).to_string();
     for (second_reply, expected_code) in [

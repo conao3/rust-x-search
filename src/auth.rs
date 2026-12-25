@@ -939,6 +939,9 @@ async fn refresh_xai_oauth_tokens(
     tokens.remove("id_token");
     if let Some(expires_in) = value.get("expires_in") {
         tokens.insert("expires_in".to_string(), expires_in.clone());
+    } else {
+        // The previous lifetime says nothing about the new access token.
+        tokens.remove("expires_in");
     }
     if let Some(token_type) = value.get("token_type").and_then(Value::as_str) {
         tokens.insert("token_type".to_string(), json!(token_type));

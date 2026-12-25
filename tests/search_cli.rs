@@ -405,6 +405,7 @@ fn selects_the_model_from_the_flag_then_the_environment_then_the_default() {
         (Some("  "), None, "grok-4.3"),
         (Some(" env-model "), None, "env-model"),
         (Some("env-model"), Some("flag-model"), "flag-model"),
+        (Some("env-model"), Some(" flag-model "), "flag-model"),
     ] {
         let mut command = cli();
         command.args(["--query", QUERY, "--dry-run"]);
@@ -417,6 +418,13 @@ fn selects_the_model_from_the_flag_then_the_environment_then_the_default() {
         let preview = successful_json(&command.output().unwrap());
         assert_eq!(preview["model"], expected);
     }
+
+    let blank = cli()
+        .env("X_SEARCH_MODEL", "env-model")
+        .args(["--query", QUERY, "--dry-run", "--model", "  "])
+        .output()
+        .unwrap();
+    assert_eq!(blank.status.code(), Some(252));
 }
 
 #[test]

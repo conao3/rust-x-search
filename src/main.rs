@@ -246,7 +246,8 @@ fn search_request_error(action: &str, error: reqwest::Error) -> anyhow::Error {
 
 fn selected_model(args: &SearchPostsArgs) -> String {
     args.model
-        .clone()
+        .as_deref()
+        .map(|value| value.trim().to_string())
         .or_else(|| {
             std::env::var("X_SEARCH_MODEL")
                 .ok()
