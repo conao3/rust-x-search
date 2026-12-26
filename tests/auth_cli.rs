@@ -4,8 +4,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -580,20 +579,8 @@ fn oauth_rejects_307_redirects_and_preserves_html_502_status() {
     let temp = tempfile::tempdir().unwrap();
 
     let trap_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    trap_listener.set_nonblocking(true).unwrap();
     let trap_addr = trap_listener.local_addr().unwrap();
-    let trap_hit = Arc::new(AtomicBool::new(false));
-    let trap_hit_clone = Arc::clone(&trap_hit);
-    let trap_thread = thread::spawn(move || {
-        let start = Instant::now();
-        while start.elapsed() < Duration::from_millis(400) {
-            if trap_listener.accept().is_ok() {
-                trap_hit_clone.store(true, Ordering::SeqCst);
-                break;
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
-    });
+    let trap_server = serve(trap_listener, vec![]);
 
     let redirect_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let redirect_addr = redirect_listener.local_addr().unwrap();
@@ -638,13 +625,9 @@ fn oauth_rejects_307_redirects_and_preserves_html_502_status() {
         .output()
         .unwrap();
     redirect_server.join().unwrap();
-    trap_thread.join().unwrap();
+    trap_server.finish();
 
     assert_eq!(out.status.code(), Some(254));
-    assert!(
-        !trap_hit.load(Ordering::SeqCst),
-        "followed 307 redirect to trap"
-    );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("307 Temporary Redirect"), "{stderr}");
     assert!(!stderr.contains("secret-refresh"), "{stderr}");
@@ -687,12 +670,23 @@ fn oauth_rejects_307_redirects_and_preserves_html_502_status() {
 
 type Recorded = (String, String, Vec<u8>);
 
-/// Answers one connection per reply in order and records the requests.
-fn serve(
-    listener: TcpListener,
-    replies: Vec<(&'static str, String)>,
-) -> thread::JoinHandle<Vec<Recorded>> {
-    thread::spawn(move || {
+struct Server {
+    stop: Sender<()>,
+    thread: thread::JoinHandle<Vec<Recorded>>,
+}
+
+impl Server {
+    /// Call after the client exits, so the last check sees every connection it made.
+    fn finish(self) -> Vec<Recorded> {
+        drop(self.stop);
+        self.thread.join().unwrap()
+    }
+}
+
+/// Answers one connection per reply in order, records the requests, and rejects any later connection.
+fn serve(listener: TcpListener, replies: Vec<(&'static str, String)>) -> Server {
+    let (stop, stopped) = mpsc::channel();
+    let thread = thread::spawn(move || {
         let mut requests = Vec::new();
         for (status, body) in replies {
             let mut stream = accept_within(&listener, Duration::from_secs(10));
@@ -700,10 +694,16 @@ fn serve(
             write_http_reply(&mut stream, status, "application/json", "", &body);
         }
         listener.set_nonblocking(true).unwrap();
-        thread::sleep(Duration::from_millis(200));
-        assert!(listener.accept().is_err(), "unexpected extra request");
-        requests
-    })
+        loop {
+            let client_exited =
+                stopped.recv_timeout(Duration::from_millis(10)) != Err(RecvTimeoutError::Timeout);
+            assert!(listener.accept().is_err(), "unexpected extra request");
+            if client_exited {
+                return requests;
+            }
+        }
+    });
+    Server { stop, thread }
 }
 
 fn assert_bearer(request: &Recorded, token: &str) {
@@ -803,8 +803,8 @@ fn refreshes_opaque_tokens_past_their_recorded_lifetime_and_drops_id_tokens() {
         successful_json(&command.output().unwrap())["Text"],
         "Answer"
     );
-    token_server.join().unwrap();
-    assert_bearer(&api_server.join().unwrap()[0], "opaque-new-access");
+    token_server.finish();
+    assert_bearer(&api_server.finish()[0], "opaque-new-access");
     let store = read_store(fixture.temp.path());
     assert_eq!(store["tokens"]["refresh_token"], "opaque-new-refresh");
     assert_eq!(store["tokens"].get("id_token"), None);
@@ -827,8 +827,8 @@ fn a_refresh_without_expires_in_leaves_the_expiry_unknown() {
         vec![("200 OK", r#"{"output_text":"Answer"}"#.to_string())],
     );
     successful_json(&command.output().unwrap());
-    token_server.join().unwrap();
-    assert_bearer(&api_server.join().unwrap()[0], "opaque-new-access");
+    token_server.finish();
+    assert_bearer(&api_server.finish()[0], "opaque-new-access");
 
     let store = read_store(fixture.temp.path());
     assert_eq!(store["tokens"].get("expires_in"), None);
@@ -859,8 +859,8 @@ fn oauth_401_refreshes_and_resends_exactly_once() {
             vec![("401 Unauthorized", "{}".to_string()), second_reply],
         );
         let output = command.output().unwrap();
-        token_server.join().unwrap();
-        let requests = api_server.join().unwrap();
+        token_server.finish();
+        let requests = api_server.finish();
         assert_bearer(&requests[0], "opaque-old-access");
         assert_bearer(&requests[1], "opaque-new-access");
         assert_eq!(requests[0].2, requests[1].2);
@@ -890,8 +890,8 @@ fn oauth_401_stops_when_the_refresh_is_rejected() {
         vec![("401 Unauthorized", "{}".to_string())],
     );
     let output = command.output().unwrap();
-    token_server.join().unwrap();
-    api_server.join().unwrap();
+    token_server.finish();
+    api_server.finish();
     assert_eq!(output.status.code(), Some(254));
     assert!(String::from_utf8_lossy(&output.stderr).contains("start-oauth-login"));
 }
@@ -910,8 +910,8 @@ fn api_key_401_and_oauth_5xx_are_never_resent() {
         let token_server = serve(fixture.token_listener, vec![]);
         let api_server = serve(fixture.api_listener, vec![(status, "{}".to_string())]);
         let output = command.output().unwrap();
-        token_server.join().unwrap();
-        api_server.join().unwrap();
+        token_server.finish();
+        api_server.finish();
         assert_eq!(output.status.code(), Some(254), "{auth}");
         assert!(String::from_utf8_lossy(&output.stderr).contains(status));
     }
@@ -933,7 +933,7 @@ fn a_blank_api_key_falls_back_to_oauth_only_in_auto_mode() {
             vec![("200 OK", r#"{"output_text":"Answer"}"#.to_string())],
         );
         successful_json(&auto.env("XAI_API_KEY", blank).output().unwrap());
-        assert_bearer(&api_server.join().unwrap()[0], "opaque-old-access");
+        assert_bearer(&api_server.finish()[0], "opaque-old-access");
     }
 }
 
@@ -956,7 +956,7 @@ fn oauth_rejects_foreign_api_hosts_before_reading_or_refreshing_credentials() {
         assert_eq!(output.status.code(), Some(252), "{stderr}");
         assert!(stderr.contains("*.x.ai"), "{stderr}");
     }
-    token_server.join().unwrap();
+    token_server.finish();
     let store = read_store(fixture.temp.path());
     assert_eq!(store["tokens"]["access_token"], "opaque-old-access");
 }
@@ -977,8 +977,8 @@ fn loopback_requests_bypass_http_proxies() {
         vec![("200 OK", r#"{"output_text":"Answer"}"#.to_string())],
     );
     successful_json(&command.output().unwrap());
-    api_server.join().unwrap();
-    proxy.join().unwrap();
+    api_server.finish();
+    proxy.finish();
 }
 
 #[test]
@@ -1005,6 +1005,34 @@ fn get_oauth_status_reports_the_expiry_time_or_null() {
     write_store(temp.path(), &store);
     assert_eq!(status()["AccessTokenExpiresAt"], "2020-01-01T01:00:00Z");
     assert_eq!(status()["AccessTokenExpiring"], true);
+}
+
+#[test]
+fn get_oauth_status_reports_an_uninspectable_store_as_a_local_error() {
+    let temp = tempfile::tempdir().unwrap();
+    let not_a_dir = temp.path().join("file");
+    fs::write(&not_a_dir, "").unwrap();
+    let output = x_search()
+        .args(["auth", "get-oauth-status", "--config-dir"])
+        .arg(&not_a_dir)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(255));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("failed to inspect"));
+}
+
+#[test]
+fn a_stored_token_with_control_characters_is_a_local_error() {
+    let fixture = OauthFixture::new();
+    write_auth_fixture(fixture.temp.path(), "bad\ntoken", Some("refresh"), None);
+    let mut command = fixture.command("oauth");
+    let api_server = serve(fixture.api_listener, vec![]);
+    let output = command.output().unwrap();
+    api_server.finish();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(255), "{stderr}");
+    assert!(stderr.contains("control characters"), "{stderr}");
+    assert!(!stderr.contains("bad"), "{stderr}");
 }
 
 #[test]

@@ -161,10 +161,11 @@ pub(crate) fn prepare_with_stdin(
             token.split_once('=').filter(|(f, _)| f.starts_with("--"))
         {
             let name = &flag[2..];
-            if find_long(command, root, name).is_none() && !matches!(name, "help" | "version") {
+            let known = find_long(command, root, name).is_some();
+            if !known && !matches!(name, "help" | "version") {
                 saw_unknown = true;
             }
-            if let Some(file_path) = paramfile_path(name, inline_value) {
+            if let Some(file_path) = paramfile_path(name, inline_value).filter(|_| known) {
                 let content = load_paramfile(inline_value, &file_path, stdin, &mut stdin_used)?;
                 out.push(OsString::from(format!("{flag}={content}")));
             } else {
@@ -187,13 +188,7 @@ pub(crate) fn prepare_with_stdin(
                             index += 2;
                             continue;
                         }
-                        if !next_token.starts_with('-')
-                            && (range.min_values() > 0
-                                || arg
-                                    .get_possible_values()
-                                    .iter()
-                                    .any(|value| value.matches(&next_token, false)))
-                        {
+                        if !next_token.starts_with('-') {
                             out.push(OsString::from(token));
                             out.push(OsString::from(next_token));
                             index += 2;
@@ -214,14 +209,6 @@ pub(crate) fn prepare_with_stdin(
                     {
                         let next_token = into_utf8(raw[index + 1].clone())?;
                         if next_token.starts_with('-') {
-                            break;
-                        }
-                        if !(range.min_values() > 0
-                            || arg
-                                .get_possible_values()
-                                .iter()
-                                .any(|value| value.matches(&next_token, false)))
-                        {
                             break;
                         }
                         index += 1;
@@ -465,6 +452,26 @@ mod tests {
             &[uri.as_str()][..],
         ] {
             assert_eq!(run_prepare(literal), literal);
+        }
+    }
+
+    #[test]
+    fn leaves_paramfiles_unread_for_commands_without_the_option() {
+        let root = root_command();
+        for argv in [
+            &[
+                "x-search",
+                "auth",
+                "get-oauth-status",
+                "--query=file:///dev/stdin",
+            ][..],
+            &["x-search", "--system-prompt=file:///nonexistent", "post"][..],
+        ] {
+            let mut stdin = Cursor::new("unread");
+            let argv: Vec<OsString> = argv.iter().map(OsString::from).collect();
+            let prepared = prepare_with_stdin(&root, argv.clone(), &mut stdin).unwrap();
+            assert_eq!(prepared, argv);
+            assert_eq!(stdin.position(), 0);
         }
     }
 

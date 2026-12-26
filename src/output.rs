@@ -123,12 +123,7 @@ fn cell_lines(value: &Value) -> Vec<String> {
     if rendered.is_empty() {
         return vec![String::new()];
     }
-    let lines: Vec<String> = rendered.lines().map(str::to_string).collect();
-    if lines.is_empty() {
-        vec![String::new()]
-    } else {
-        lines
-    }
+    rendered.lines().map(str::to_string).collect()
 }
 
 fn pad(value: &str, width: usize) -> String {

@@ -26,6 +26,7 @@ const XAI_OAUTH_REDIRECT_HOST: &str = "127.0.0.1";
 const XAI_OAUTH_REDIRECT_PORT: u16 = 56121;
 const XAI_OAUTH_REDIRECT_PATH: &str = "/callback";
 const MAX_CALLBACK_HEADER_BYTES: usize = 16 * 1024;
+const CALLBACK_HEADER_TIMEOUT: Duration = Duration::from_secs(2);
 const DEFAULT_CONFIG_SUBDIR: &str = "x-search";
 const AUTH_FILE_NAME: &str = "auth.json";
 const AUTH_STORE_VERSION: u64 = 1;
@@ -204,7 +205,10 @@ pub fn get_oauth_status(config: &ConfigArgs) -> Result<GetOauthStatusOutput> {
         access_token_expiring: false,
         access_token_expires_at: None,
     };
-    if !auth_file.exists() {
+    if !auth_file
+        .try_exists()
+        .with_context(|| format!("failed to inspect {}", auth_file.display()))?
+    {
         return Ok(output);
     }
     let auth_store = read_auth_store(&auth_file)?;
@@ -438,7 +442,8 @@ pub(crate) fn wait_for_oauth_callback(
                 if remaining.is_zero() {
                     break;
                 }
-                let _ = stream.set_read_timeout(Some(remaining.min(Duration::from_secs(2))));
+                // One deadline covers all reads, so a slow client cannot extend the wait.
+                let header_deadline = Instant::now() + remaining.min(CALLBACK_HEADER_TIMEOUT);
                 let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
 
                 let mut buffer = Vec::with_capacity(1024);
@@ -446,6 +451,12 @@ pub(crate) fn wait_for_oauth_callback(
                 let mut complete_headers = false;
                 let mut read_failed = false;
                 while buffer.len() < MAX_CALLBACK_HEADER_BYTES {
+                    let read_timeout = header_deadline.saturating_duration_since(Instant::now());
+                    // A zero timeout is an error, which also ends the read at the deadline.
+                    if stream.set_read_timeout(Some(read_timeout)).is_err() {
+                        read_failed = true;
+                        break;
+                    }
                     match stream.read(&mut chunk) {
                         Ok(0) => break,
                         Ok(size) => {
@@ -851,7 +862,7 @@ async fn resolve_oauth_credentials(
         let client = oauth_http_client(timeout)?;
         refresh_xai_oauth_tokens(&auth_file, &client, endpoints, None).await
     } else {
-        Ok(access_token)
+        sendable_stored_token(access_token)
     }
 }
 
@@ -866,7 +877,7 @@ async fn refresh_xai_oauth_tokens(
     let mut auth_store = read_auth_store(auth_file)?;
     let access_token = xai_access_token(&auth_store)?;
     if rejected != Some(access_token.as_str()) && !access_token_is_expiring(&auth_store) {
-        return Ok(access_token);
+        return sendable_stored_token(access_token);
     }
 
     let refresh_token = xai_refresh_token(&auth_store)?;
@@ -1104,6 +1115,16 @@ fn xai_access_token(auth_store: &Value) -> Result<String> {
                 "xAI OAuth state is missing access_token. Run x-search auth start-oauth-login to re-authenticate."
             )
         })
+}
+
+/// Rejects a stored token that cannot be sent in a header, as `resolve_api_key_credentials` does.
+fn sendable_stored_token(access_token: String) -> Result<String> {
+    if access_token.chars().any(char::is_control) {
+        bail!(
+            "xAI OAuth access_token contains control characters. Run x-search auth start-oauth-login --force to re-authenticate."
+        );
+    }
+    Ok(access_token)
 }
 
 fn xai_refresh_token(auth_store: &Value) -> Result<String> {
@@ -1441,6 +1462,34 @@ mod tests {
         .unwrap();
         client_thread.join().unwrap();
         assert_eq!(callback.code.as_deref(), Some("valid-code"));
+    }
+
+    #[test]
+    fn a_slow_client_cannot_extend_the_callback_wait() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        // Stops at the first failed write, or after 2 s if the wait ignores its deadline.
+        let client_thread = thread::spawn(move || {
+            for _ in 0..100 {
+                if stream.write_all(b"G").is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        });
+
+        let start = Instant::now();
+        let error = wait_for_oauth_callback(
+            listener,
+            XAI_OAUTH_REDIRECT_PATH,
+            "expected-state",
+            Duration::from_millis(200),
+        )
+        .unwrap_err();
+        let elapsed = start.elapsed();
+        client_thread.join().unwrap();
+        assert_eq!(classify(error).exit_code(), 254);
+        assert!(elapsed < Duration::from_secs(1), "waited {elapsed:?}");
     }
 
     #[test]

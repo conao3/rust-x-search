@@ -25,7 +25,7 @@ nix develop --command make check
 nix build
 ```
 
-`make check` runs `cargo fmt --all -- --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked`, and `cargo build --locked --release`.
+`make verify` runs `cargo fmt --all -- --check`, `cargo clippy --locked --all-targets -- -D warnings`, and `cargo test --locked`. `make check` runs `make verify` and then `cargo build --locked --release`. CI runs `make verify` because its `nix build` step already builds the release binary.
 
 When editing `.github/workflows/*.yml`, keep `uses:` pinned to immutable release tags (`owner/repo@vX.Y.Z`) and verify `.github/workflows/actions.lock` with `nix develop --command gh-actions-lock --verify`, which CI also runs. It needs an authenticated `gh` or `GH_TOKEN`; `--verify-local` checks coverage offline.
 

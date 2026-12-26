@@ -33,6 +33,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: nix develop --command gh-actions-lock --verify
       - name: Run check suite
-        run: nix develop --command make check
+        run: nix develop --command make verify
       - name: Build Nix package
         run: nix build

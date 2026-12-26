@@ -27,6 +27,6 @@ jobs:
           persist-credentials: false
       - uses: cachix/install-nix-action@v32.1.1
       - name: Run check suite
-        run: nix develop --command make check
+        run: nix develop --command make verify
       - name: Build Nix package
         run: nix build
